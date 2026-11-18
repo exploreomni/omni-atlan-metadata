@@ -48,6 +48,20 @@ _FORBIDDEN_PERMANENT_BODY_MARKERS = (
 )
 
 
+def _verify_ssl_from(value: Any) -> bool:
+    """TLS verification is on unless the credential explicitly turns it off.
+
+    Credential extras arrive as strings, and ``bool("false")`` is True while
+    ``bool("")`` is False, so a plain ``bool()`` gets both cases backwards.
+    """
+    if value is None or isinstance(value, bool):
+        return value is not False
+    text = str(value).strip().lower()
+    if text in ("", "null", "none"):
+        return True
+    return text not in ("false", "0", "no", "off")
+
+
 class _RateLimiter:
     """Thread-safe minimum-interval gate. With rpm=60 calls are spaced ≥1s apart."""
 
@@ -451,7 +465,7 @@ class ClientClass:
                 "'https://your-org.omniapp.co/api'."
             )
 
-        verify_ssl = bool(credentials.get("verify_ssl", True))
+        verify_ssl = _verify_ssl_from(credentials.get("verify_ssl"))
         timeout_seconds = int(credentials.get("timeout_seconds", 30))
 
         # Swap in the process-wide per-host limiter now that the base URL is

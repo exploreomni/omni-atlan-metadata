@@ -1860,3 +1860,28 @@ def test_cci_shape_many_perms_denied_completes_without_recheck(monkeypatch):
     assert yaml_route.call_count == 60, (
         f"expected 60 YAML calls (no recheck), got {yaml_route.call_count}"
     )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, True),
+        ("", True),
+        ("null", True),
+        (True, True),
+        ("true", True),
+        (False, False),
+        ("false", False),
+        ("0", False),
+    ],
+)
+def test_tls_verification_is_off_only_when_explicitly_turned_off(raw, expected):
+    """Credential extras arrive as strings. A blank or unset value must keep
+    TLS verification on, and the string "false" must mean off."""
+    from app.client import ClientClass
+
+    creds = {"omni_base_url": "https://test.omniapp.co/api", "omni_api_token": "tok-test"}
+    if raw is not None:
+        creds["verify_ssl"] = raw
+    client = ClientClass(credentials=creds, rpm=0)
+    assert client._credentials.verify_ssl is expected

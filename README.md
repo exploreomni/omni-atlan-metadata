@@ -156,6 +156,8 @@ Credential (stored under `atlan-connectors-omni`):
 |-------|-------------|
 | `host` | Omni API base URL, e.g. `https://your-org.omniapp.co/api` |
 | `password` | Omni organization API key |
+| `extra.verify_ssl` | Optional. TLS verification stays on unless this is explicitly `false`. |
+| `extra.timeout_seconds` | Optional HTTP timeout, default `30`. |
 
 Setup form:
 
