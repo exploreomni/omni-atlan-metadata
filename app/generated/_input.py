@@ -22,6 +22,8 @@ class AppInputContract(ExtractionInput):
     """Concurrent workers for per-model YAML and per-document detail fetches. The rate limit below still applies. Default 10."""
     rate_limit_rpm: int = 60
     """Per-minute request cap for Omni's API. Lower it if your Omni org has a tighter limit. Default 60."""
+    crawl_only_content_backed_workbooks: bool = True
+    """Default on. Skips the temporary WORKBOOK models Omni creates for open sessions, which on a large org outnumber real workbooks 100 to 1. Turn off only if named workbooks in your org are missing from /v1/documents."""
     atlan_source_connection_map: str = ""
     """JSON object mapping an Omni connectionId to an Atlan source-connection qualifiedName, for warehouse → Omni topic lineage. Leave empty to skip source-side lineage."""
     preflight_check: str = ""

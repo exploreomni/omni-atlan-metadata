@@ -120,6 +120,12 @@ uiConfig {
           default = 60
           width = 4
         }
+        ["crawl_only_content_backed_workbooks"] = new Widgets.BooleanInput {
+          title = "Only crawl workbooks backed by content"
+          helpText = "Default on. Skips the temporary WORKBOOK models Omni creates for open sessions, which on a large org outnumber real workbooks 100 to 1. Turn off only if named workbooks in your org are missing from /v1/documents."
+          defaultSelection = true
+          width = 4
+        }
         ["atlan_source_connection_map"] = new Widgets.TextInput {
           title = "Atlan source-connection map (optional)"
           helpText = "JSON object mapping an Omni connectionId to an Atlan source-connection qualifiedName, for warehouse → Omni topic lineage. Leave empty to skip source-side lineage."

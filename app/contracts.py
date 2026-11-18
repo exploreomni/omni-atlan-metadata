@@ -106,6 +106,11 @@ class OmniRunInput(Input):
     @field_validator("crawl_only_content_backed_workbooks", mode="before")
     @classmethod
     def _coerce_bool(cls, value: object) -> bool:
+        # A workflow created before the form had this toggle sends it blank;
+        # blank means "not set", so keep the default rather than read it as
+        # false.
+        if isinstance(value, str) and value.strip().lower() in ("", "null", "none"):
+            return True
         return to_bool(value, True)
 
 

@@ -21,6 +21,7 @@
           "page_size": "{{page_size}}",
           "max_concurrency": "{{max_concurrency}}",
           "rate_limit_rpm": "{{rate_limit_rpm}}",
+          "crawl_only_content_backed_workbooks": "{{crawl_only_content_backed_workbooks}}",
           "atlan_source_connection_map": "{{atlan_source_connection_map}}",
           "preflight_check": "{{preflight-check}}"
         }

@@ -84,7 +84,7 @@ def test_numeric_strings_are_coerced():
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [("false", False), ("0", False), ("null", False), ("true", True), (None, True)],
+    [("false", False), ("0", False), ("true", True), (None, True)],
 )
 def test_workbook_filter_flag_strings(value, expected):
     # bool("false") is True, so string flags must be parsed, not cast.
@@ -147,6 +147,18 @@ def test_entities_written_one_file_per_type(tmp_path):
     assert path == str(tmp_path / "OmniV01Model" / "result-0.json")
     rows = [json.loads(line) for line in open(path, encoding="utf-8")]
     assert [r["attributes"]["qualifiedName"] for r in rows] == ["a", "c"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("", True), ("null", True), (None, True), ("true", True), ("false", False), (False, False)],
+)
+def test_the_workbook_filter_stays_on_unless_turned_off(raw, expected):
+    """Workflows created before the form had this toggle send it blank. A
+    blank must keep the filter on, or a large org starts crawling every
+    temporary session workbook."""
+    kwargs = {} if raw is None else {"crawl_only_content_backed_workbooks": raw}
+    assert OmniRunInput(**kwargs).crawl_only_content_backed_workbooks is expected
 
 
 def test_ars_entities_are_routed_to_resolvable(tmp_path):
