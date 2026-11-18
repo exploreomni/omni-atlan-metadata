@@ -116,6 +116,11 @@ class OmniRunOutput(Output):
     connection_qualified_name: str = ""
     publish_state_prefix: str = ""
     current_state_prefix: str = ""
+    # The Atlan connections publish may resolve warehouse lineage against.
+    # Empty means publish discovers them from the refs' connector types.
+    ars_lookup_connection_qns: Annotated[list[str], MaxItems(500)] = Field(
+        default_factory=list
+    )
     entity_count: int = 0
 
 

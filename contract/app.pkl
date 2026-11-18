@@ -24,6 +24,25 @@ connectorConfigName = "atlan-connectors-omni"
 credentialConnectorType = "rest"
 argoPackageNames { "@omni/omni" }
 
+// The publish node is declared here rather than through `pipeline.publish`
+// because it needs an arg the typed step does not model:
+// `ars_lookup_connection_qns`, which limits warehouse-lineage lookups to the
+// connections the operator mapped. The flags below restate the typed step's
+// defaults, since a bare PublishNode defaults several of them to false.
+extraNodes {
+  ["publish"] = new PublishNode {
+    connectionCreationEnabled = true
+    connectionCacheEnabled = true
+    connectionCacheViaAppEnabled = true
+    currentStateEnabled = true
+    currentStateViaAppEnabled = true
+    connectionEntity = "{{connection}}"
+    args {
+      ["ars_lookup_connection_qns"] = "$.extract.outputs.ars_lookup_connection_qns"
+    }
+  }
+}
+
 pipeline {
   extract {
     // The workflow's own ceiling; the crawl task's 8h start-to-close sits

@@ -100,6 +100,13 @@
     },
     {
       "contract": "OmniRunOutput",
+      "field": "ars_lookup_connection_qns",
+      "required": false,
+      "status": "active",
+      "type": "list[str]"
+    },
+    {
+      "contract": "OmniRunOutput",
       "field": "artifacts",
       "required": null,
       "status": "active",

@@ -99,6 +99,18 @@ def parse_source_connection_map(value: str) -> dict[str, str]:
     return {str(k): str(v) for k, v in parsed.items() if k and v}
 
 
+def ars_lookup_connection_qns(source_connection_map: dict[str, str]) -> list[str]:
+    """The mapped warehouse connections, as publish's ARS lookup allowlist.
+
+    Without it publish searches every connection of a ref's connector type,
+    so on a tenant with two Redshift connections holding the same
+    database/schema/table the topic could be linked to the wrong one.
+    """
+    return sorted(
+        {str(qn).strip().rstrip("/") for qn in source_connection_map.values() if qn}
+    )
+
+
 # Entities carrying an ARS reference are resolved by publish before anything
 # else, and only from flat files directly under transformed/resolvable/.
 RESOLVABLE = "resolvable"
@@ -234,6 +246,7 @@ class OmniApp(App):
         connection_qn = input.connection.attributes.qualified_name
         epoch = connection_epoch_ms(connection_qn)
         cred_ref, inline_creds = route_credentials(input)
+        source_map = parse_source_connection_map(input.atlan_source_connection_map)
 
         result = await self.extract_and_transform(
             ExtractTransformInput(
@@ -245,9 +258,7 @@ class OmniApp(App):
                 max_pages=input.max_pages,
                 max_concurrency=input.max_concurrency,
                 crawl_only_content_backed_workbooks=input.crawl_only_content_backed_workbooks,
-                atlan_source_connection_map=parse_source_connection_map(
-                    input.atlan_source_connection_map
-                ),
+                atlan_source_connection_map=source_map,
             )
         )
 
@@ -279,5 +290,6 @@ class OmniApp(App):
                 f"{connection_qn}/publish-state"
             ),
             current_state_prefix=f"argo-artifacts/{connection_qn}/current-state",
+            ars_lookup_connection_qns=ars_lookup_connection_qns(source_map),
             entity_count=result.entity_count,
         )

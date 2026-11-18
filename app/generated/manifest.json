@@ -49,6 +49,7 @@
           "connection_cache_via_app_enabled": true,
           "current_state_enabled": true,
           "current_state_via_app_enabled": true,
+          "ars_lookup_connection_qns": "$.extract.outputs.ars_lookup_connection_qns",
           "app_name": "publish"
         }
       },

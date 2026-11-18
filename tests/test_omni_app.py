@@ -263,3 +263,25 @@ def test_zero_is_rejected_at_input(field):
     # crash only after the whole listing pass.
     with pytest.raises(ValueError):
         OmniRunInput(**{field: 0})
+
+
+# --- ARS lookup scope -----------------------------------------------------------
+
+
+def test_ars_lookups_are_scoped_to_the_mapped_connections():
+    """Without an allowlist, publish searches every connection of the ref's
+    connector type, so a tenant with two Redshift connections holding the same
+    database/schema/table could link the topic to the wrong one."""
+    from app.omni_app import ars_lookup_connection_qns
+
+    mapping = {"c1": "default/redshift/1", "c2": "default/redshift/2", "c3": "default/redshift/1"}
+    assert ars_lookup_connection_qns(mapping) == ["default/redshift/1", "default/redshift/2"]
+    # No map, no allowlist: publish keeps its own discovery (and there is no
+    # source lineage to resolve anyway).
+    assert ars_lookup_connection_qns({}) == []
+
+
+def test_publish_node_receives_the_lookup_allowlist():
+    manifest = json.load(open("app/generated/manifest.json", encoding="utf-8"))
+    args = manifest["dag"]["publish"]["inputs"]["args"]
+    assert args["ars_lookup_connection_qns"] == "$.extract.outputs.ars_lookup_connection_qns"
