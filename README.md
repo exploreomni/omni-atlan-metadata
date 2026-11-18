@@ -165,7 +165,7 @@ Setup form:
 | `page_size` | `50` | Records per API page |
 | `max_concurrency` | `10` | Max in-flight per-model-YAML + per-document-detail fetches |
 | `rate_limit_rpm` | `60` | Per-minute request cap for Omni's API |
-| `atlan_source_connection_map` | empty | JSON object mapping Omni connection IDs to Atlan source-database connection qualifiedNames, e.g. `{"omni-conn-id": "default/snowflake/1700000000"}`. When set, the connector emits Source-Table → Topic lineage, resolved at publish time; the mapped connection supplies the warehouse connector type. Database-agnostic. |
+| `atlan_source_connection_map` | empty | JSON object mapping Omni connection IDs to Atlan source-database connection qualifiedNames, e.g. `{"omni-conn-id": "default/snowflake/1700000000"}`. When set, the connector emits Source-Table → Topic lineage, resolved at publish time; the mapped connection supplies the warehouse connector type and scopes the lookup, so each topic links to tables in its own mapped connection. Database-agnostic. |
 
 ## Deployment to Atlan
 

@@ -604,8 +604,11 @@ def test_source_process_inputs_name_each_backing_table():
     )
     inputs = p["attributes"]["inputs"]
     assert all(i["typeName"] == "Table" for i in inputs)
+    components = [i["attributes"]["arsIdentity"]["components"] for i in inputs]
+    assert {c["connectionQualifiedName"] for c in components} == set(SOURCE_MAP.values())
     assert {
-        tuple(i["attributes"]["arsIdentity"]["components"].values()) for i in inputs
+        (c["connectorType"], c["databaseName"], c["schemaName"], c["name"])
+        for c in components
     } == {
         ("snowflake", "analytics", "public", "orders"),
         ("snowflake", "analytics", "public", "customers"),
@@ -946,12 +949,14 @@ def test_source_process_inputs_are_ars_refs_in_source_case():
         "uniqueAttributes": {"qualifiedName": f"{CONN_QN}/model/m1/topic/orders"},
     }]
     identities = [i["attributes"]["arsIdentity"] for i in p["attributes"]["inputs"]]
+    # Each ref names its mapped Atlan connection, so two connections of the
+    # same type holding the same table cannot be confused.
     assert [i["components"] for i in identities] == [
-        {"connectorType": "redshift", "databaseName": "Analytics",
-         "schemaName": "PUBLIC", "name": "Orders"},
+        {"connectorType": "redshift", "connectionQualifiedName": "default/redshift/1715940367",
+         "databaseName": "Analytics", "schemaName": "PUBLIC", "name": "Orders"},
         # A view without a catalog falls back to the Omni connection's database.
-        {"connectorType": "redshift", "databaseName": "analytics",
-         "schemaName": "PUBLIC", "name": "orders_v"},
+        {"connectorType": "redshift", "connectionQualifiedName": "default/redshift/1715940367",
+         "databaseName": "analytics", "schemaName": "PUBLIC", "name": "orders_v"},
     ]
     for ident in identities:
         assert ident["matchTypeNames"] == ["Table", "View", "MaterialisedView"]
