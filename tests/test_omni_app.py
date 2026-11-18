@@ -285,3 +285,142 @@ def test_publish_node_receives_the_lookup_allowlist():
     manifest = json.load(open("app/generated/manifest.json", encoding="utf-8"))
     args = manifest["dag"]["publish"]["inputs"]["args"]
     assert args["ars_lookup_connection_qns"] == "$.extract.outputs.ars_lookup_connection_qns"
+
+
+# --- resuming a failed crawl ------------------------------------------------------
+
+
+def test_crawl_task_retries_within_the_workflow_ceiling():
+    """A retry resumes from the checkpoint, so the task may retry. Each attempt
+    gets the full per-attempt timeout, so the total must still end before the
+    workflow's own 24h ceiling on the extract step, with room for upload."""
+    from application_sdk.app.task import get_task_metadata
+
+    meta = get_task_metadata(OmniApp.extract_and_transform)
+    manifest = json.load(open("app/generated/manifest.json", encoding="utf-8"))
+    workflow_ceiling = manifest["dag"]["extract"]["error_handling"][
+        "start_to_close_timeout_seconds"
+    ]
+    assert meta.retry_max_attempts > 1
+    assert meta.schedule_to_close_seconds is not None
+    assert meta.schedule_to_close_seconds < workflow_ceiling
+
+
+class _ResumingTaskContext:
+    """Task context whose previous attempt left a checkpoint."""
+
+    def __init__(self, checkpoint):
+        self.checkpoint = checkpoint
+        self.beats = []
+
+    async def run_in_thread(self, func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    def heartbeat(self, *details):
+        self.beats.append(details)
+
+    def get_last_heartbeat_details(self):
+        return (self.checkpoint,) if self.checkpoint else ()
+
+    def get_heartbeat_details(self, cls):
+        return self.checkpoint
+
+
+PREFIX = "artifacts/apps/omni-app/workflows/wf-1/run-1/crawl-checkpoint"
+REPORT = {"model_id": "m1", "topics": [], "failures": {}, "forbidden": None}
+
+
+async def _run_checkpointed_task(monkeypatch, checkpoint=None, crawl=None):
+    from application_sdk.app.base import App
+
+    task_ctx = _ResumingTaskContext(checkpoint)
+    monkeypatch.setattr(App, "_task_context", task_ctx)
+    loaded = AsyncMock(return_value={"m1": REPORT} if checkpoint else {})
+    monkeypatch.setattr("app.omni_app.load_finished_models", loaded)
+    uploads = AsyncMock(return_value="sha")
+    monkeypatch.setattr("app.checkpoint.upload_file_from_bytes", uploads)
+
+    app = OmniApp()
+    ctx = MagicMock()
+    ctx.resolve_credential_raw_or_inline = AsyncMock(return_value=RESOLVED)
+    with (
+        patch.object(OmniApp, "context", ctx, create=True),
+        patch("app.omni_app.ClientClass") as client_ctor,
+        patch("app.omni_app.OmniMetadataTransformer") as transformer_ctor,
+    ):
+        client_ctor.return_value.fetch_snapshot.side_effect = crawl or (
+            lambda **_k: SNAPSHOT
+        )
+        client_ctor.return_value._forbidden_model_ids = []
+        client_ctor.return_value._failures = {}
+        client_ctor.return_value._stats = {}
+        transformer_ctor.return_value.transform.return_value = []
+        await app.extract_and_transform(
+            ExtractTransformInput(connection_epoch_ms="1", checkpoint_prefix=PREFIX)
+        )
+    return client_ctor, loaded, uploads, task_ctx
+
+
+@pytest.mark.asyncio
+async def test_a_retry_resumes_from_the_previous_attempts_checkpoint(monkeypatch):
+    from app.checkpoint import CrawlCheckpoint
+
+    previous = CrawlCheckpoint(chunks=3, models_done=40)
+    client_ctor, loaded, _, _ = await _run_checkpointed_task(monkeypatch, previous)
+
+    assert loaded.await_args.args == (PREFIX, previous)
+    kwargs = client_ctor.return_value.fetch_snapshot.call_args.kwargs
+    assert kwargs["resume"] == {"m1": REPORT}
+    assert callable(kwargs["on_model_done"])
+
+
+@pytest.mark.asyncio
+async def test_progress_is_saved_when_the_crawl_fails(monkeypatch):
+    """The periodic save may not have run since the last models finished; a
+    failing attempt writes them before the error propagates, so the retry
+    does not redo them."""
+
+    def crawl(**kwargs):
+        kwargs["on_model_done"](REPORT)
+        raise RuntimeError("Omni went away")
+
+    with pytest.raises(RuntimeError, match="Omni went away"):
+        await _run_checkpointed_task(monkeypatch, crawl=crawl)
+    # _run_checkpointed_task raised before returning, so read the patched
+    # upload back from the module.
+    import app.checkpoint as checkpoint
+
+    uploads = checkpoint.upload_file_from_bytes
+    assert uploads.await_count == 1
+    key, body = uploads.await_args.args[:2]
+    assert key == f"{PREFIX}/chunk-00000.jsonl"
+    assert json.loads(body)["model_id"] == "m1"
+
+
+@pytest.mark.asyncio
+async def test_an_error_omni_will_repeat_is_not_retried(monkeypatch):
+    """With retries on, a rejected token must fail once rather than crawl the
+    listing three times to hit the same 401."""
+    from application_sdk.errors import AuthError
+
+    from app.client import NonRetryableOmniApiError
+
+    def crawl(**_k):
+        raise NonRetryableOmniApiError("401 Unauthorized", status_code=401)
+
+    with pytest.raises(AuthError) as raised:
+        await _run_checkpointed_task(monkeypatch, crawl=crawl)
+    assert raised.value.effective_retryable is False
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_attempt_keeps_the_checkpoint_until_it_saves_its_own(monkeypatch):
+    """The SDK's keep-alive beat re-sends this attempt's last details, which
+    are empty until the first save. If that empty beat lands first and this
+    attempt then fails too, the next one would find no checkpoint and crawl
+    everything again. So the resumed attempt carries the old one forward."""
+    from app.checkpoint import CrawlCheckpoint
+
+    previous = CrawlCheckpoint(chunks=3, models_done=40)
+    _, _, _, task_ctx = await _run_checkpointed_task(monkeypatch, previous)
+    assert task_ctx.beats[0] == (previous,)

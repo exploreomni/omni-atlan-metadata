@@ -136,6 +136,9 @@ class ExtractTransformInput(Input):
     max_concurrency: int = 10
     crawl_only_content_backed_workbooks: bool = True
     atlan_source_connection_map: SourceConnectionMap = Field(default_factory=dict)
+    # Where the crawl saves finished models so a retried attempt can resume.
+    # Empty turns checkpointing off.
+    checkpoint_prefix: str = ""
 
 
 class TransformedFile(BaseModel):

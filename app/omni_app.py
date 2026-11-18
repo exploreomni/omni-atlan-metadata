@@ -26,10 +26,21 @@ from application_sdk.app import App, task
 from application_sdk.contracts.storage import DeclaredFile, UploadRefsInput
 from application_sdk.contracts.types import FileReference, StorageTier
 from application_sdk.credentials import route_credentials
-from application_sdk.errors import InvalidInputError
+from application_sdk.errors import (
+    AppPermissionDeniedError,
+    AuthError,
+    InternalError,
+    InvalidInputError,
+)
 from application_sdk.observability.logger_adaptor import get_logger
 
-from app.client import ClientClass
+from app.checkpoint import (
+    FLUSH_INTERVAL_SECONDS,
+    CrawlCheckpoint,
+    ModelCheckpointer,
+    load_finished_models,
+)
+from app.client import ClientClass, OmniApiError
 from app.contracts import (
     ExtractTransformInput,
     ExtractTransformOutput,
@@ -44,17 +55,23 @@ from app.transformer import OmniMetadataTransformer
 logger = get_logger(__name__)
 
 # The crawl is one long activity. Measured runtime on the largest org with
-# data is ~3h, so 8h leaves headroom while still bounding total work. The
+# data is ~3h, so 8h per attempt leaves headroom while still bounding work. The
 # heartbeat is what makes that ceiling enforceable: Temporal delivers the
 # timeout and cancellation to the worker on a heartbeat, so without one a
 # timed-out crawl keeps calling Omni unobserved (one run ran ~9h44m past its
-# deadline). A retry restarts the crawl from zero, so on a multi-hour
-# extraction it buys nothing but a second full window of load on Omni's API;
-# raise the attempt count once the crawl can resume from a checkpoint.
+# deadline).
+#
+# A retry resumes the model pass from the checkpoint (app/checkpoint.py), so
+# an org too large for one attempt finishes over several. The total is capped
+# below the workflow's 24h ceiling on the extract step, leaving time for the
+# upload after the crawl. The first retry waits a minute, so a burst of Omni
+# rate limiting that failed an attempt has eased before the next starts.
 CRAWL_TIMEOUT_SECONDS = 8 * 60 * 60
+CRAWL_TOTAL_SECONDS = 22 * 60 * 60
 CRAWL_HEARTBEAT_TIMEOUT_SECONDS = 5 * 60
 CRAWL_AUTO_HEARTBEAT_SECONDS = 30
-CRAWL_MAX_ATTEMPTS = 1
+CRAWL_MAX_ATTEMPTS = 3
+CRAWL_RETRY_INITIAL_INTERVAL_SECONDS = 60
 
 
 def connection_epoch_ms(connection_qualified_name: str) -> str:
@@ -151,6 +168,36 @@ def write_entities_by_type(
     return written
 
 
+async def _save_progress(checkpointer: ModelCheckpointer | None) -> None:
+    """Save the models finished since the last periodic write, so the retry
+    after this failing attempt does not redo them. Bounded, because on a
+    timeout the attempt has little time left; failing to save only costs the
+    retry some re-crawling."""
+    if checkpointer is None:
+        return
+    try:
+        await asyncio.wait_for(checkpointer.flush(), timeout=30)
+    except Exception:
+        logger.warning("Could not save crawl progress before failing.", exc_info=True)
+
+
+def _as_task_error(exc: OmniApiError) -> Exception:
+    """Mark an Omni error that will repeat on retry as non-retryable.
+
+    The client already says which errors those are (a rejected token, a
+    permanent 403, a bad request); without this the platform would retry
+    them like any other exception and repeat the listing pass each time.
+    """
+    if exc.retryable:
+        return exc
+    message = f"Omni rejected the crawl: {exc}"
+    if exc.status_code == 401:
+        return AuthError(message=message, cause=exc)
+    if exc.status_code == 403:
+        return AppPermissionDeniedError(message=message, cause=exc)
+    return InternalError(message=message, retryable=False, cause=exc)
+
+
 class OmniApp(App):
     """Crawls Omni connections, models, topics, folders and documents."""
 
@@ -158,9 +205,11 @@ class OmniApp(App):
 
     @task(
         timeout_seconds=CRAWL_TIMEOUT_SECONDS,
+        schedule_to_close_seconds=CRAWL_TOTAL_SECONDS,
         heartbeat_timeout_seconds=CRAWL_HEARTBEAT_TIMEOUT_SECONDS,
         auto_heartbeat_seconds=CRAWL_AUTO_HEARTBEAT_SECONDS,
         retry_max_attempts=CRAWL_MAX_ATTEMPTS,
+        retry_initial_interval_seconds=CRAWL_RETRY_INITIAL_INTERVAL_SECONDS,
     )
     async def extract_and_transform(
         self, input: ExtractTransformInput
@@ -175,6 +224,29 @@ class OmniApp(App):
         # concurrently, and a shared client would send one org's requests with
         # another org's token. Throttling stays process-wide per Omni host.
         run_client = ClientClass(credentials=credentials)
+
+        # Models an earlier attempt finished are restored rather than fetched
+        # again; models finished from here on are saved as the crawl goes.
+        checkpointer: ModelCheckpointer | None = None
+        finished: dict[str, dict[str, Any]] = {}
+        if input.checkpoint_prefix:
+            previous = self.get_heartbeat_details(CrawlCheckpoint)
+            if previous is not None:
+                # The SDK's keep-alive beat re-sends this attempt's last
+                # details, which are empty until the first save. Carry the
+                # old checkpoint forward so an attempt that fails before its
+                # first save does not erase it for the next.
+                self.heartbeat(previous)
+                finished = await load_finished_models(input.checkpoint_prefix, previous)
+            checkpointer = ModelCheckpointer(
+                input.checkpoint_prefix, heartbeat=self.heartbeat, resume_from=previous
+            )
+        flusher = (
+            asyncio.create_task(checkpointer.flush_every(FLUSH_INTERVAL_SECONDS))
+            if checkpointer is not None
+            else None
+        )
+
         # fetch_snapshot is synchronous and runs for hours on a large org, so it
         # runs off the event loop to keep heartbeats flowing. A thread cannot be
         # killed, so cancellation is passed in cooperatively: the client checks
@@ -189,11 +261,22 @@ class OmniApp(App):
                 max_concurrency=input.max_concurrency,
                 crawl_only_content_backed_workbooks=input.crawl_only_content_backed_workbooks,
                 abort=abort,
+                resume=finished,
+                on_model_done=checkpointer.record if checkpointer is not None else None,
             )
         except asyncio.CancelledError:
             abort.set()
+            await _save_progress(checkpointer)
+            raise
+        except OmniApiError as exc:
+            await _save_progress(checkpointer)
+            raise _as_task_error(exc) from exc
+        except Exception:
+            await _save_progress(checkpointer)
             raise
         finally:
+            if flusher is not None:
+                flusher.cancel()
             run_client.close()
 
         transformer = OmniMetadataTransformer(
@@ -259,6 +342,10 @@ class OmniApp(App):
                 max_concurrency=input.max_concurrency,
                 crawl_only_content_backed_workbooks=input.crawl_only_content_backed_workbooks,
                 atlan_source_connection_map=source_map,
+                checkpoint_prefix=(
+                    f"artifacts/apps/{self.name}/workflows/{input.workflow_id}/"
+                    f"{self.run_id}/crawl-checkpoint"
+                ),
             )
         )
 

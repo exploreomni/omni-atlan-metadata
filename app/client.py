@@ -9,7 +9,7 @@ import hashlib
 import random
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import httpx
 import yaml
@@ -310,6 +310,10 @@ class ClientClass:
         # re-raise and swallow repeatedly on identical junk.
         self._yaml_parse_cache: dict[str, Any] = {}
         self._yaml_parse_cache_lock = threading.Lock()
+        # The failures the model being crawled on this thread has caused, so
+        # each finished model can be reported with its own share of the run's
+        # tallies (see `_crawl_model`). Unset outside the model pass.
+        self._model_tally = threading.local()
         if credentials:
             self.load_credentials(credentials)
 
@@ -355,7 +359,46 @@ class ClientClass:
         just makes the swallow observable.
         """
         self._failures[category] = self._failures.get(category, 0) + 1
+        self._tally_for_model(category)
         logger.warning("omni fetch failure (%s) %s: %r", category, context, exc)
+
+    def _tally_for_model(self, category: str) -> None:
+        counts = getattr(self._model_tally, "failures", None)
+        if counts is not None:
+            counts[category] = counts.get(category, 0) + 1
+
+    def _crawl_model(self, model: dict[str, Any]) -> dict[str, Any]:
+        """Crawl one model and report it with the failures it caused.
+
+        The report is what a checkpoint saves and a resumed attempt replays
+        (see `fetch_snapshot`'s `resume`), so it must carry exactly this
+        model's share of the run's tallies. A pool thread runs one model at a
+        time, so thread-local counts are this model's alone.
+        """
+        self._model_tally.failures = {}
+        self._model_tally.forbidden = None
+        try:
+            topics = self._fetch_topics_for_model(model)
+            return {
+                "model_id": str(model.get("id") or ""),
+                "topics": topics,
+                "failures": dict(self._model_tally.failures),
+                "forbidden": self._model_tally.forbidden,
+            }
+        finally:
+            self._model_tally.failures = None
+            self._model_tally.forbidden = None
+
+    def _replay_finished_model(self, report: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Restore a model finished by an earlier attempt: its tallies, its
+        forbidden-model entry, and its topics."""
+        for category, count in (report.get("failures") or {}).items():
+            self._failures[category] = self._failures.get(category, 0) + int(count)
+        forbidden = report.get("forbidden")
+        if forbidden:
+            self._forbidden_model_ids.append(str(report["model_id"]))
+            self._forbidden_model_scopes.append((str(forbidden[0]), str(forbidden[1])))
+        return list(report.get("topics") or [])
 
     def load_credentials(self, credentials: dict[str, Any]) -> None:
         # Accept both credential shapes:
@@ -883,11 +926,13 @@ class ClientClass:
             return self.get_model_yaml(model_id, mode="combined")
         except OmniForbiddenError as exc:
             self._failures["model_yaml_forbidden"] += 1
+            self._tally_for_model("model_yaml_forbidden")
             self._forbidden_model_ids.append(str(model_id))
             model = (getattr(self, "_model_lookup", None) or {}).get(str(model_id)) or {}
             kind = str(model.get("modelKind") or "UNKNOWN")
             connection_id = str(model.get("connectionId") or "UNKNOWN")
             self._forbidden_model_scopes.append((kind, connection_id))
+            self._model_tally.forbidden = [kind, connection_id]
             # conformance: ignore[L004] an expected per-model 403; a traceback per model floods the log on orgs with thousands of them
             logger.warning(
                 "omni model YAML forbidden (model_id=%s name=%r modelKind=%s "
@@ -1513,7 +1558,18 @@ class ClientClass:
         model_kinds: Sequence[str] | None = None,
         crawl_only_content_backed_workbooks: bool = True,
         abort: threading.Event | None = None,
+        resume: Mapping[str, Mapping[str, Any]] | None = None,
+        on_model_done: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
+        """Crawl the org into a snapshot for the transformer.
+
+        `on_model_done` receives each model's report as it finishes, for the
+        caller to checkpoint. `resume` takes those reports back from an earlier
+        attempt: those models are restored rather than fetched, except a model
+        whose YAML fetch failed, which a retry may now succeed on. Listings and
+        document details are always fetched fresh, so a model deleted since
+        the earlier attempt is not restored.
+        """
         # Cap rather than reject: an operator page_size of 500 would otherwise
         # 400 on every listing call.
         page_size = min(int(page_size or 50), OMNI_MAX_PAGE_SIZE)
@@ -1638,15 +1694,29 @@ class ClientClass:
         )
 
         topics: list[dict[str, Any]] = []
+        finished = resume or {}
+        to_crawl: list[dict[str, Any]] = []
+        for m in topic_models:
+            report = finished.get(str(m.get("id") or ""))
+            if report is not None and not (report.get("failures") or {}).get("model_yaml"):
+                topics.extend(self._replay_finished_model(report))
+            else:
+                to_crawl.append(m)
+        total_models = len(topic_models)
+        done_models = total_models - len(to_crawl)
+        if done_models:
+            logger.info(
+                "fetch_snapshot: %s/%s models restored from the checkpoint",
+                done_models,
+                total_models,
+            )
         with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
-            model_futures = {
-                executor.submit(self._fetch_topics_for_model, m): m
-                for m in topic_models
-            }
-            total_models = len(model_futures)
-            done_models = 0
+            model_futures = [executor.submit(self._crawl_model, m) for m in to_crawl]
             for future in as_completed(model_futures):
-                topics.extend(future.result())
+                report = future.result()
+                topics.extend(report["topics"])
+                if on_model_done is not None:
+                    on_model_done(report)
                 done_models += 1
                 if done_models % 5 == 0 or done_models == total_models:
                     # Failure tallies ride the progress line. The end-of-pass

@@ -69,6 +69,7 @@ contract/app.pkl               # Source of the setup form, credential form, mani
 atlan.yaml                     # Hand-maintained (see the comment at its top)
 app/
   omni_app.py                  # OmniApp: run() + the crawl-and-transform task
+  checkpoint.py                # Saves crawl progress so a retry resumes
   contracts.py                 # Typed Input/Output contracts
   credentials.py               # Normalises inbound credential shapes
   handler.py                   # Test auth + preflight for the setup form
@@ -83,7 +84,22 @@ tests/
   test_transformer.py          # Transformer
   test_omni_app.py             # App, contracts and credential handling
   test_handler.py              # Test auth + preflight
+  test_resume.py               # Resuming a crawl after a failed attempt
 ```
+
+### Retries and resuming
+
+The crawl task gets up to 3 attempts of at most 8 hours each, capped at 22
+hours in total (the workflow allows 24 for the step). A retry does not start
+over. Every 2 minutes the crawl saves the models it has finished to object
+storage, under the run's `crawl-checkpoint/` prefix, and the next attempt
+restores those models instead of fetching them again. Listings and document
+details are always fetched fresh, so a model deleted between attempts is not
+restored. A model whose YAML fetch failed is fetched again, since a retry may
+succeed where the first attempt did not.
+
+Errors that will repeat on a retry (a rejected token, a permanent 403, a bad
+request) fail the run on the first attempt.
 
 ## Local development
 
