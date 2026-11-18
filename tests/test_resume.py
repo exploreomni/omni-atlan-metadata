@@ -19,7 +19,7 @@ import respx
 from application_sdk.storage import create_memory_store
 
 from app.checkpoint import CrawlCheckpoint, ModelCheckpointer, load_finished_models
-from app.client import ClientClass
+from app.client import ClientClass, OmniApiError
 
 BASE = "https://test.omniapp.co/api"
 CREDS = {"omni_base_url": BASE, "omni_api_token": "tok-test"}
@@ -42,8 +42,14 @@ def _client(monkeypatch) -> ClientClass:
     return ClientClass(credentials=CREDS, rpm=0)
 
 
-def _mock_org(models=MODELS, flaky_status=500) -> dict[str, respx.Route]:
-    """Listings plus one YAML route per model; returns the YAML routes."""
+def _mock_org(
+    models=MODELS, flaky_status=500, topic_status=404, forbidden_body="You do not have permission"
+) -> dict[str, respx.Route]:
+    """Listings plus one YAML route per model; returns the YAML routes.
+
+    ``topic_status`` is what every topic-detail request answers: 404 (Omni
+    cannot compile the topic, a permanent answer) or e.g. 500 (transient).
+    """
     respx.get(f"{BASE}/v1/connections").mock(
         return_value=httpx.Response(200, json={"connections": []})
     )
@@ -55,13 +61,13 @@ def _mock_org(models=MODELS, flaky_status=500) -> dict[str, respx.Route]:
     respx.get(f"{BASE}/v1/folders").mock(return_value=httpx.Response(200, json=EMPTY))
     respx.get(f"{BASE}/v1/documents").mock(return_value=httpx.Response(200, json=EMPTY))
     respx.get(url__regex=r".*/v1/models/[^/]+/topic/.*").mock(
-        return_value=httpx.Response(404)
+        return_value=httpx.Response(topic_status, text="boom")
     )
     routes = {}
     for m in models:
         mid = m["id"]
         if mid == "nope":
-            response = httpx.Response(403, text="You do not have permission")
+            response = httpx.Response(403, text=forbidden_body)
         elif mid == "flaky":
             response = (
                 httpx.Response(200, json={"files": {}})
@@ -163,6 +169,88 @@ def test_resume_drops_models_no_longer_listed(monkeypatch):
 
     assert "ok2" not in {t["modelId"] for t in resumed["topics"]}
     assert "ok1" in {t["modelId"] for t in resumed["topics"]}
+
+
+@respx.mock
+def test_a_model_with_a_transient_topic_failure_is_fetched_again_on_resume(monkeypatch):
+    """A topic-detail failure that a retry can fix (a 5xx, a 429 after
+    backoff) loses that topic's lineage, dimensions and measures. Restoring
+    the model from the checkpoint would keep it lost on every attempt."""
+    _mock_org(topic_status=500)
+    _, reports = _crawl(_client(monkeypatch))
+    assert reports["ok1"]["failures"].get("topic_detail")
+
+    respx.reset()
+    routes = _mock_org()
+    _crawl(_client(monkeypatch), resume=reports)
+
+    assert routes["ok1"].call_count == 1
+
+
+@respx.mock
+def test_a_topic_omni_cannot_compile_does_not_force_a_refetch(monkeypatch):
+    """A topic-detail 404 is Omni's final answer, so it does not make the
+    model's crawl incomplete."""
+    _mock_org(topic_status=404)
+    _, reports = _crawl(_client(monkeypatch))
+
+    respx.reset()
+    routes = _mock_org()
+    _crawl(_client(monkeypatch), resume=reports)
+
+    assert routes["ok1"].call_count == 0
+
+
+@respx.mock
+def test_a_403_that_may_be_a_burst_is_fetched_again_on_resume(monkeypatch):
+    """Omni answers some request bursts with a 403 whose body is not the
+    permission message. That verdict must not be replayed as final."""
+    _mock_org(forbidden_body="Invalid bearer token")
+    _, reports = _crawl(_client(monkeypatch))
+    assert reports["nope"]["forbidden"] == ["SHARED", "c2"]
+
+    respx.reset()
+    routes = _mock_org()
+    client = _client(monkeypatch)
+    _crawl(client, resume=reports)
+
+    assert routes["nope"].call_count == 1
+    assert client._forbidden_model_ids == ["nope"]
+    assert client._failures["model_yaml_forbidden"] == 1
+
+
+@respx.mock
+def test_a_permanent_403_is_replayed_from_the_checkpoint(monkeypatch):
+    _mock_org()
+    _, reports = _crawl(_client(monkeypatch))
+
+    respx.reset()
+    routes = _mock_org()
+    _crawl(_client(monkeypatch), resume=reports)
+
+    assert routes["nope"].call_count == 0
+
+
+def _only_locked_models():
+    return [{"id": "nope", "name": "Locked", "modelKind": "SHARED", "connectionId": "c2"}]
+
+
+@respx.mock
+def test_a_token_that_can_read_no_model_fails_without_a_retry(monkeypatch):
+    """When every model answered with Omni's permission message, a retry
+    gets the same answer; it should fail once instead of three times."""
+    _mock_org(models=_only_locked_models())
+    with pytest.raises(OmniApiError) as raised:
+        _crawl(_client(monkeypatch))
+    assert raised.value.retryable is False
+
+
+@respx.mock
+def test_every_model_refused_in_a_burst_is_still_retried(monkeypatch):
+    _mock_org(models=_only_locked_models(), forbidden_body="Invalid bearer token")
+    with pytest.raises(OmniApiError) as raised:
+        _crawl(_client(monkeypatch))
+    assert raised.value.retryable is True
 
 
 # --- the checkpointer -----------------------------------------------------------

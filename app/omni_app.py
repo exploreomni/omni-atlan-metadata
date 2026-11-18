@@ -40,7 +40,7 @@ from app.checkpoint import (
     ModelCheckpointer,
     load_finished_models,
 )
-from app.client import ClientClass, OmniApiError
+from app.client import ClientClass, OmniApiError, OmniForbiddenError
 from app.contracts import (
     ExtractTransformInput,
     ExtractTransformOutput,
@@ -193,6 +193,10 @@ def _as_task_error(exc: OmniApiError) -> Exception:
     message = f"Omni rejected the crawl: {exc}"
     if exc.status_code == 401:
         return AuthError(message=message, cause=exc)
+    if isinstance(exc, OmniForbiddenError) and not exc.permanent:
+        # Omni refuses some request bursts with a 403 whose body is not its
+        # permission message; a later attempt can succeed.
+        return InternalError(message=message, retryable=True, cause=exc)
     if exc.status_code == 403:
         return AppPermissionDeniedError(message=message, cause=exc)
     return InternalError(message=message, retryable=False, cause=exc)

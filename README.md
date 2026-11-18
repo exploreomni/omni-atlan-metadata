@@ -95,8 +95,11 @@ over. Every 2 minutes the crawl saves the models it has finished to object
 storage, under the run's `crawl-checkpoint/` prefix, and the next attempt
 restores those models instead of fetching them again. Listings and document
 details are always fetched fresh, so a model deleted between attempts is not
-restored. A model whose YAML fetch failed is fetched again, since a retry may
-succeed where the first attempt did not.
+restored. Only a model whose crawl was complete is restored. A model that lost
+anything to a failure a retry could fix (its YAML, a topic's detail, the
+override probe, or a 403 that may have been a burst refusal) is fetched again.
+A 403 counts as permanent only when Omni's body says the token has no
+permission.
 
 Errors that will repeat on a retry (a rejected token, a permanent 403, a bad
 request) fail the run on the first attempt.

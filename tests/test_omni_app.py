@@ -414,6 +414,36 @@ async def test_an_error_omni_will_repeat_is_not_retried(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_permanent_403_fails_once(monkeypatch):
+    from application_sdk.errors import AppPermissionDeniedError
+
+    from app.client import OmniForbiddenError
+
+    def crawl(**_k):
+        raise OmniForbiddenError("403", body="You do not have permission", permanent=True)
+
+    with pytest.raises(AppPermissionDeniedError) as raised:
+        await _run_checkpointed_task(monkeypatch, crawl=crawl)
+    assert raised.value.effective_retryable is False
+
+
+@pytest.mark.asyncio
+async def test_a_403_that_may_be_a_burst_is_retried(monkeypatch):
+    """Omni refuses some request bursts with a 403 whose body is not its
+    permission message; the next attempt can succeed, so it must get one."""
+    from application_sdk.errors import InternalError
+
+    from app.client import OmniForbiddenError
+
+    def crawl(**_k):
+        raise OmniForbiddenError("403", body="Invalid bearer token")
+
+    with pytest.raises(InternalError) as raised:
+        await _run_checkpointed_task(monkeypatch, crawl=crawl)
+    assert raised.value.effective_retryable is True
+
+
+@pytest.mark.asyncio
 async def test_a_resumed_attempt_keeps_the_checkpoint_until_it_saves_its_own(monkeypatch):
     """The SDK's keep-alive beat re-sends this attempt's last details, which
     are empty until the first save. If that empty beat lands first and this

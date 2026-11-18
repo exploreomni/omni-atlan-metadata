@@ -158,12 +158,15 @@ class OmniForbiddenError(NonRetryableOmniApiError):
     """A 403 that survived one re-check: the token cannot read this path.
 
     Raised by `_get_json` on the second 403 for a request. `body` carries a
-    truncated response body for the operator's log line.
+    truncated response body for the operator's log line. `permanent` is true
+    when the body is Omni's own "no permission" message; otherwise the 403 may
+    still be a burst refusal that a later attempt would not get.
     """
 
-    def __init__(self, message: str, body: str = ""):
+    def __init__(self, message: str, body: str = "", permanent: bool = False):
         super().__init__(message, status_code=403, retryable=False)
         self.body = body
+        self.permanent = permanent
 
 
 # Per-run tallies of silently-swallowed errors, grouped by blast radius.
@@ -301,6 +304,8 @@ class ClientClass:
         # (modelKind, connectionId) of each forbidden model, for the end-of-pass
         # summary that tells an operator which part of the org the token misses.
         self._forbidden_model_scopes: list[tuple[str, str]] = []
+        # How many of those 403s carried Omni's own "no permission" message.
+        self._forbidden_permanent = 0
         # sha1(file content) -> parsed yaml. On tenants where workbooks carry
         # byte-identical copies of their shared model's .topic / .view files,
         # yaml.safe_load dominated the model pass (one measured run: 390k
@@ -360,12 +365,26 @@ class ClientClass:
         """
         self._failures[category] = self._failures.get(category, 0) + 1
         self._tally_for_model(category)
+        # A topic Omni cannot compile (404) is its final answer; anything else
+        # might succeed on another attempt.
+        if not (
+            category == "topic_detail"
+            and isinstance(exc, OmniApiError)
+            and exc.status_code == 404
+        ):
+            self._mark_model_incomplete()
         logger.warning("omni fetch failure (%s) %s: %r", category, context, exc)
 
     def _tally_for_model(self, category: str) -> None:
         counts = getattr(self._model_tally, "failures", None)
         if counts is not None:
             counts[category] = counts.get(category, 0) + 1
+
+    def _mark_model_incomplete(self) -> None:
+        """Note that the model being crawled on this thread lost something a
+        later attempt could still fetch, so a resume must crawl it again."""
+        if getattr(self._model_tally, "failures", None) is not None:
+            self._model_tally.complete = False
 
     def _crawl_model(self, model: dict[str, Any]) -> dict[str, Any]:
         """Crawl one model and report it with the failures it caused.
@@ -377,6 +396,7 @@ class ClientClass:
         """
         self._model_tally.failures = {}
         self._model_tally.forbidden = None
+        self._model_tally.complete = True
         try:
             topics = self._fetch_topics_for_model(model)
             return {
@@ -384,10 +404,14 @@ class ClientClass:
                 "topics": topics,
                 "failures": dict(self._model_tally.failures),
                 "forbidden": self._model_tally.forbidden,
+                # Only a complete model is restored on resume: one that lost
+                # data to a failure a retry could fix is crawled again.
+                "complete": self._model_tally.complete,
             }
         finally:
             self._model_tally.failures = None
             self._model_tally.forbidden = None
+            self._model_tally.complete = True
 
     def _replay_finished_model(self, report: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Restore a model finished by an earlier attempt: its tallies, its
@@ -396,6 +420,8 @@ class ClientClass:
             self._failures[category] = self._failures.get(category, 0) + int(count)
         forbidden = report.get("forbidden")
         if forbidden:
+            # Only complete reports are replayed, so this 403 was permanent.
+            self._forbidden_permanent += 1
             self._forbidden_model_ids.append(str(report["model_id"]))
             self._forbidden_model_scopes.append((str(forbidden[0]), str(forbidden[1])))
         return list(report.get("topics") or [])
@@ -540,6 +566,7 @@ class ClientClass:
                     raise OmniForbiddenError(
                         f"GET {path} forbidden (403). body={body!r}",
                         body=body,
+                        permanent=True,
                     )
                 if not forbidden_rechecked:
                     forbidden_rechecked = True
@@ -933,6 +960,10 @@ class ClientClass:
             connection_id = str(model.get("connectionId") or "UNKNOWN")
             self._forbidden_model_scopes.append((kind, connection_id))
             self._model_tally.forbidden = [kind, connection_id]
+            if exc.permanent:
+                self._forbidden_permanent += 1
+            else:
+                self._mark_model_incomplete()
             # conformance: ignore[L004] an expected per-model 403; a traceback per model floods the log on orgs with thousands of them
             logger.warning(
                 "omni model YAML forbidden (model_id=%s name=%r modelKind=%s "
@@ -1585,6 +1616,7 @@ class ClientClass:
         self._unresolved_views_logged = set()
         self._forbidden_model_ids = []
         self._forbidden_model_scopes = []
+        self._forbidden_permanent = 0
         self._yaml_parse_cache = {}
         connections = self.list_connections()
         logger.info("fetch_snapshot: %s connections", len(connections))
@@ -1698,7 +1730,7 @@ class ClientClass:
         to_crawl: list[dict[str, Any]] = []
         for m in topic_models:
             report = finished.get(str(m.get("id") or ""))
-            if report is not None and not (report.get("failures") or {}).get("model_yaml"):
+            if report is not None and report.get("complete"):
                 topics.extend(self._replay_finished_model(report))
             else:
                 to_crawl.append(m)
@@ -1785,12 +1817,14 @@ class ClientClass:
         # ratio outright; we keep the all-forbidden check as insurance.
         forbidden = self._failures.get("model_yaml_forbidden", 0)
         if total_models > 0 and forbidden == total_models:
+            # When every 403 carried Omni's permission message a retry gets
+            # the same answers, so fail once; any other 403 may be a burst.
             raise OmniApiError(
                 f"all {total_models} models returned 403 — the token cannot "
                 f"read any model's YAML. Check its scope on the Omni org, or "
                 f"lower rate_limit_rpm if this looks like a burst refusal. "
                 f"Aborting before transform.",
-                retryable=True,
+                retryable=self._forbidden_permanent < forbidden,
             )
         if self._forbidden_model_ids:
             by_kind = Counter(kind for kind, _ in self._forbidden_model_scopes)
