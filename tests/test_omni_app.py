@@ -159,10 +159,13 @@ def test_ars_entities_are_routed_to_resolvable(tmp_path):
                                    "attributes": {"arsIdentity": {"components": {}}}}]},
     }
     plain_process = {"typeName": "Process", "attributes": {"qualifiedName": "p"}}
-    written = write_entities_by_type(str(tmp_path), [ars_process, plain_process])
+    # Free text from Omni can contain the word; it is not an ARS ref.
+    topic = {"typeName": "OmniV01Topic", "attributes": {"description": "uses arsIdentity"}}
+    written = write_entities_by_type(str(tmp_path), [ars_process, plain_process, topic])
     assert {name: count for name, (_, count) in written.items()} == {
         "resolvable": 1,
         "Process": 1,
+        "OmniV01Topic": 1,
     }
     assert written["resolvable"][0] == str(tmp_path / "resolvable" / "0.json")
 

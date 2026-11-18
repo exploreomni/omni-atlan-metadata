@@ -138,6 +138,20 @@ def transformed_leaf(group: str) -> str:
     return f"{RESOLVABLE}/0.json" if group == RESOLVABLE else f"{group}/result-0.json"
 
 
+def _has_ars_ref(entity: dict[str, Any]) -> bool:
+    """Whether a lineage input or output is a ref publish must resolve.
+
+    Checked structurally: Omni labels and descriptions are free text and can
+    contain any word.
+    """
+    attributes = entity.get("attributes") or {}
+    return any(
+        isinstance(ref, dict) and "arsIdentity" in (ref.get("attributes") or {})
+        for side in ("inputs", "outputs")
+        for ref in attributes.get(side) or []
+    )
+
+
 def write_entities_by_type(
     out_dir: str, entities: list[dict[str, Any]]
 ) -> dict[str, tuple[str, int]]:
@@ -151,7 +165,7 @@ def write_entities_by_type(
     for entity in entities:
         group = (
             RESOLVABLE
-            if "arsIdentity" in json.dumps(entity)
+            if _has_ars_ref(entity)
             else str(entity.get("typeName") or "unknown")
         )
         grouped[group].append(entity)
