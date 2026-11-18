@@ -1460,6 +1460,47 @@ def test_contiguous_forbidden_models_cost_two_requests_each_and_never_abort(monk
     assert any("no access to f3" in w for w in forbidden_logs), "body snippet missing"
 
 
+@respx.mock
+def test_forbidden_models_are_logged_with_their_identity_and_summarised(monkeypatch):
+    """A token that cannot read some models' YAML is normal (thousands on one
+    org). Each skipped model is logged with what an operator needs to scope
+    the token, and the run ends with counts by modelKind and connection. A
+    permanent 403 is never re-checked, so its log must not claim it was."""
+    client = _quiet_client(monkeypatch)
+    warnings = _capture(monkeypatch, "warning")
+    models = [
+        {"id": "f1", "name": "Sales", "modelKind": "SHARED", "connectionId": "c1"},
+        {"id": "f2", "name": "Ops", "modelKind": "SHARED", "connectionId": "c2"},
+        {"id": "f3", "name": "Mkt", "modelKind": "SHARED", "connectionId": "c1",
+         "baseModelId": "b9"},
+    ]
+    _mock_listings(models + [{"id": "ok1", "modelKind": "SHARED"}])
+    for m in models:
+        respx.get(
+            f"https://test.omniapp.co/api/v1/models/{m['id']}/yaml",
+            params={"mode": "combined"},
+        ).mock(return_value=httpx.Response(
+            403, text="You do not have permission to read the model yaml"))
+    # One readable model, so the run is not judged wholly forbidden.
+    _mock_yaml("ok1", {"orders.topic": _ORDERS_TOPIC})
+    respx.get("https://test.omniapp.co/api/v1/models/ok1/topic/orders").mock(
+        return_value=httpx.Response(404)
+    )
+
+    client.fetch_snapshot(max_concurrency=1)
+
+    per_model = [w for w in warnings if "model YAML forbidden" in w]
+    assert len(per_model) == 3
+    f3 = next(w for w in per_model if "model_id=f3" in w)
+    for part in ("name='Mkt'", "modelKind=SHARED", "connectionId=c1", "baseModelId=b9"):
+        assert part in f3, f"{part} missing from {f3!r}"
+    assert not any("re-check" in w for w in per_model)
+
+    summary = next(w for w in warnings if "returned 403 for their YAML" in w)
+    assert "'SHARED': 3" in summary
+    assert "'c1': 2" in summary and "'c2': 1" in summary
+
+
 def _mock_estate(n_models: int, n_forbidden: int) -> None:
     """n_models plain models, the first n_forbidden of which 403 on YAML."""
     _mock_listings([{"id": f"m{i:03d}"} for i in range(n_models)])

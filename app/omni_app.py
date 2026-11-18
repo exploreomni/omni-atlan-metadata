@@ -29,7 +29,6 @@ from application_sdk.credentials import route_credentials
 from application_sdk.errors import InvalidInputError
 from application_sdk.observability.logger_adaptor import get_logger
 
-from app.atlan_catalog import AtlanCatalogResolver
 from app.client import ClientClass
 from app.contracts import (
     ExtractTransformInput,
@@ -100,21 +99,37 @@ def parse_source_connection_map(value: str) -> dict[str, str]:
     return {str(k): str(v) for k, v in parsed.items() if k and v}
 
 
+# Entities carrying an ARS reference are resolved by publish before anything
+# else, and only from flat files directly under transformed/resolvable/.
+RESOLVABLE = "resolvable"
+
+
+def transformed_leaf(group: str) -> str:
+    """The object-store key of a group's file under ``transformed/``."""
+    return f"{RESOLVABLE}/0.json" if group == RESOLVABLE else f"{group}/result-0.json"
+
+
 def write_entities_by_type(
     out_dir: str, entities: list[dict[str, Any]]
 ) -> dict[str, tuple[str, int]]:
-    """Write one ``<out_dir>/<typeName>/result-0.json`` JSONL file per type.
+    """Write one JSONL file per group under ``out_dir``.
 
-    Publish reads the ``transformed/`` tree as ``<typeName>/result-<n>.json``.
-    Returns ``{typeName: (path, record_count)}``.
+    An entity with an ``arsIdentity`` anywhere in it goes to
+    ``resolvable/0.json``; every other entity goes to
+    ``<typeName>/result-0.json``. Returns ``{group: (path, record_count)}``.
     """
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for entity in entities:
-        grouped[str(entity.get("typeName") or "unknown")].append(entity)
+        group = (
+            RESOLVABLE
+            if "arsIdentity" in json.dumps(entity)
+            else str(entity.get("typeName") or "unknown")
+        )
+        grouped[group].append(entity)
 
     written: dict[str, tuple[str, int]] = {}
     for type_name, rows in grouped.items():
-        path = os.path.join(out_dir, type_name, "result-0.json")
+        path = os.path.join(out_dir, *transformed_leaf(type_name).split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:  # noqa: ASYNC230 — runs in a worker thread
             for row in rows:
@@ -169,20 +184,11 @@ class OmniApp(App):
         finally:
             run_client.close()
 
-        # Resolves warehouse qualifiedNames to their Atlan typeName so lineage
-        # inputs reference the right type. It needs ATLAN_BASE_URL and
-        # ATLAN_API_KEY; without them it reports `enabled == False` and
-        # source-table lineage emits nothing rather than guessing "Table".
-        source_type_resolver = AtlanCatalogResolver()
         transformer = OmniMetadataTransformer(
             connection_epoch_ms=input.connection_epoch_ms,
             atlan_source_connection_map=dict(input.atlan_source_connection_map),
-            source_type_resolver=source_type_resolver,
         )
-        try:
-            entities = await self.run_in_thread(transformer.transform, snapshot=snapshot)
-        finally:
-            source_type_resolver.close()
+        entities = await self.run_in_thread(transformer.transform, snapshot=snapshot)
 
         out_dir = os.path.join(tempfile.mkdtemp(prefix="omni-transform-"), "transformed")
         written = await self.run_in_thread(write_entities_by_type, out_dir, entities)
@@ -194,8 +200,7 @@ class OmniApp(App):
         logger.info(
             "Omni extraction complete: entities=%d by_type=%s snapshot_counts=%s "
             "fetch_failures=%s fetch_stats=%s forbidden_models=%d "
-            "forbidden_model_ids_sample=%s source_type_resolver_enabled=%s "
-            "source_type_resolver_stats=%s",
+            "forbidden_model_ids_sample=%s",
             len(entities),
             {name: count for name, (_, count) in written.items()},
             {
@@ -206,8 +211,6 @@ class OmniApp(App):
             dict(getattr(run_client, "_stats", {})),
             len(forbidden),
             forbidden[:50],
-            source_type_resolver.enabled,
-            source_type_resolver.stats,
         )
 
         return ExtractTransformOutput(
@@ -256,7 +259,7 @@ class OmniApp(App):
         delivered = await self.upload_refs(
             UploadRefsInput(
                 files=[
-                    DeclaredFile(ref=f.file, label=f"{f.type_name}/result-0.json")
+                    DeclaredFile(ref=f.file, label=transformed_leaf(f.type_name))
                     for f in result.files
                     if f.file is not None and f.record_count
                 ],

@@ -53,9 +53,9 @@ Not all Omni models are synced to Atlan:
 The connector emits Atlan `Process` entities so lineage edges render in Atlan's graph view. Two kinds:
 
 - **Topic → Document** — one Process per unique (topic, document) pair. Inputs are pulled from the document detail's `queryPresentations[].topicName`, deduped per document. `inputs: [OmniV01Topic]`, `outputs: [OmniV01Document]`. Always emitted; no extra config required.
-- **Source Table → Topic** — one Process per topic, with one input per backing view (base + joined). Each view's source table qualifiedName is built from the user-supplied `atlan_source_connection_map` plus the view's `catalog`/`schema`/`table_name` returned by the topic API. When a view has no `catalog` (single-database connectors like Postgres), the Omni connection's `database` is used as the catalog. Database-agnostic — works with Snowflake, Redshift, BigQuery, Postgres, etc. `inputs: [Table]`, `outputs: [OmniV01Topic]`. **Disabled by default**; enable by setting `atlan_source_connection_map`.
+- **Source Table → Topic** — one Process per topic, with one input per backing view (base + joined). Each input is a lookup that Atlan's publish step resolves against the warehouse connector's assets (ARS): the connector type comes from the connection named in `atlan_source_connection_map`, and the database, schema and table come from the topic API's `catalog`/`schema`/`table_name`, in the source's own case. A Table, View or MaterialisedView may match; only live assets match, and a table with no match is dropped from the edge. When a view has no `catalog` (single-database connectors like Postgres), the Omni connection's `database` is used. These Processes are written to `transformed/resolvable/`, which publish resolves first. `outputs: [OmniV01Topic]`. **Disabled by default**; enable by setting `atlan_source_connection_map`.
 
-`Process` is Atlan's built-in supertype, so no custom typedef is registered for it. If a customer's source database hasn't been crawled in Atlan, source-table Process entities are still emitted but the lineage edge will not render until the table assets exist.
+`Process` is Atlan's built-in supertype, so no custom typedef is registered for it. Every lineage Process carries the Omni `connectionQualifiedName`, so it is removed with its connection. A source-table Process whose every input misses is dropped, so lineage appears once the warehouse has been crawled into Atlan.
 
 ## App structure
 
@@ -74,7 +74,6 @@ app/
   handler.py                   # Test auth + preflight for the setup form
   client.py                    # Omni REST API client (concurrent N+1 mitigation)
   transformer.py               # Raw Omni data → Atlan entity dicts (OmniV01* shape)
-  atlan_catalog.py             # Resolves warehouse tables' Atlan typeName for lineage
   typedefs.py                  # Reference definitions of the Omni typedefs
   generated/                   # Generated from contract/app.pkl; do not edit
 scripts/
@@ -147,7 +146,7 @@ Setup form:
 | `page_size` | `50` | Records per API page |
 | `max_concurrency` | `10` | Max in-flight per-model-YAML + per-document-detail fetches |
 | `rate_limit_rpm` | `60` | Per-minute request cap for Omni's API |
-| `atlan_source_connection_map` | empty | JSON object mapping Omni connection IDs to Atlan source-database connection qualifiedNames, e.g. `{"omni-conn-id": "default/snowflake/1700000000"}`. When set, the connector emits Source-Table → Topic lineage. Database-agnostic. Also needs `ATLAN_BASE_URL` and `ATLAN_API_KEY` on the worker to resolve each table's Atlan type; without them no source-table lineage is emitted. |
+| `atlan_source_connection_map` | empty | JSON object mapping Omni connection IDs to Atlan source-database connection qualifiedNames, e.g. `{"omni-conn-id": "default/snowflake/1700000000"}`. When set, the connector emits Source-Table → Topic lineage, resolved at publish time; the mapped connection supplies the warehouse connector type. Database-agnostic. |
 
 ## Deployment to Atlan
 

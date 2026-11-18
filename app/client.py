@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
@@ -297,6 +298,9 @@ class ClientClass:
         self._unresolved_views_logged: set[tuple[Any, ...]] = set()
         # Model ids whose YAML the token cannot read (confirmed 403).
         self._forbidden_model_ids: list[str] = []
+        # (modelKind, connectionId) of each forbidden model, for the end-of-pass
+        # summary that tells an operator which part of the org the token misses.
+        self._forbidden_model_scopes: list[tuple[str, str]] = []
         # sha1(file content) -> parsed yaml. On tenants where workbooks carry
         # byte-identical copies of their shared model's .topic / .view files,
         # yaml.safe_load dominated the model pass (one measured run: 390k
@@ -880,13 +884,21 @@ class ClientClass:
         except OmniForbiddenError as exc:
             self._failures["model_yaml_forbidden"] += 1
             self._forbidden_model_ids.append(str(model_id))
+            model = (getattr(self, "_model_lookup", None) or {}).get(str(model_id)) or {}
+            kind = str(model.get("modelKind") or "UNKNOWN")
+            connection_id = str(model.get("connectionId") or "UNKNOWN")
+            self._forbidden_model_scopes.append((kind, connection_id))
             # conformance: ignore[L004] an expected per-model 403; a traceback per model floods the log on orgs with thousands of them
             logger.warning(
-                "omni model YAML forbidden (model_id=%s): 403 again on re-check; "
-                "skipping this model's topics. Not counted toward the model-YAML "
-                "abort threshold. body=%r",
+                "omni model YAML forbidden (model_id=%s name=%r modelKind=%s "
+                "connectionId=%s baseModelId=%s): skipping this model's topics. "
+                "Not counted toward the model-YAML abort threshold. body=%r",
                 model_id,
-                exc.body
+                model.get("name"),
+                kind,
+                connection_id,
+                model.get("baseModelId"),
+                exc.body,
             )
             return None
         except Exception as exc:
@@ -1516,6 +1528,7 @@ class ClientClass:
         self._prefetched_yaml = {}
         self._unresolved_views_logged = set()
         self._forbidden_model_ids = []
+        self._forbidden_model_scopes = []
         self._yaml_parse_cache = {}
         connections = self.list_connections()
         logger.info("fetch_snapshot: %s connections", len(connections))
@@ -1710,12 +1723,17 @@ class ClientClass:
                 retryable=True,
             )
         if self._forbidden_model_ids:
+            by_kind = Counter(kind for kind, _ in self._forbidden_model_scopes)
+            by_connection = Counter(conn for _, conn in self._forbidden_model_scopes)
             logger.warning(
                 "fetch_snapshot: %s model(s) returned 403 for their YAML and were "
-                "skipped (token scope): %s%s",
+                "skipped (token scope). By modelKind: %s. By connectionId: %s. "
+                "First ids: %s%s",
                 len(self._forbidden_model_ids),
+                dict(by_kind.most_common()),
+                dict(by_connection.most_common()),
                 self._forbidden_model_ids[:20],
-                ' ...' if len(self._forbidden_model_ids) > 20 else ''
+                " ..." if len(self._forbidden_model_ids) > 20 else "",
             )
 
         for model in models:

@@ -95,50 +95,10 @@ SNAPSHOT = {
 }
 
 
-class _StubSourceTypeResolver:
-    """Trivial resolver that answers whatever `response` says for each QN.
-
-    `response` can be a mapping (`{qn: typeName}`) or a bare string
-    ("Table" to make every QN resolve to Table — the historical default
-    from before source-type resolution was dynamic). `enabled` controls
-    the activity-dict stat; defaults to True so most tests look like
-    production.
-    """
-
-    def __init__(
-        self,
-        response: dict[str, str] | str | None = "Table",
-        enabled: bool = True,
-    ) -> None:
-        self._response = response
-        self.enabled = enabled
-        self.calls: list[str] = []
-
-    @property
-    def stats(self) -> dict[str, int]:
-        return {"lookups": len(self.calls), "hits": 0, "misses": 0, "errors": 0}
-
-    def resolve_type(self, qualified_name: str) -> str | None:
-        self.calls.append(qualified_name)
-        if isinstance(self._response, dict):
-            return self._response.get(qualified_name)
-        return self._response
-
-
-def transform(
-    atlan_source_connection_map: dict[str, str] | None = None,
-    source_type_resolver: Any = None,
-) -> list[dict]:
-    # Default to a resolver that still emits Table for every QN so the
-    # existing suite — written before source-type resolution — keeps the
-    # same semantics it had. Tests that care about the new behaviour pass
-    # their own resolver explicitly.
-    if source_type_resolver is None:
-        source_type_resolver = _StubSourceTypeResolver(response="Table")
+def transform(atlan_source_connection_map: dict[str, str] | None = None) -> list[dict]:
     t = OmniMetadataTransformer(
         connection_epoch_ms=EPOCH,
         atlan_source_connection_map=atlan_source_connection_map,
-        source_type_resolver=source_type_resolver,
     )
     return t.transform(SNAPSHOT)
 
@@ -635,21 +595,22 @@ def test_source_to_topic_process_emitted():
     assert p["attributes"]["name"] == "sources -> Orders"
 
 
-def test_source_process_inputs_use_table_typename():
+def test_source_process_inputs_name_each_backing_table():
     entities = transform(atlan_source_connection_map=SOURCE_MAP)
     p = next(
         e for e in entities
         if e["typeName"] == "Process"
         and e["attributes"]["qualifiedName"] == f"{CONN_QN}/process/source/topic/mod1/orders"
     )
-    inputs = p["relationshipAttributes"]["inputs"]
+    inputs = p["attributes"]["inputs"]
     assert all(i["typeName"] == "Table" for i in inputs)
-    qns = {i["uniqueAttributes"]["qualifiedName"] for i in inputs}
-    assert qns == {
-        "default/snowflake/1700000000/analytics/public/orders",
-        "default/snowflake/1700000000/analytics/public/customers",
+    assert {
+        tuple(i["attributes"]["arsIdentity"]["components"].values()) for i in inputs
+    } == {
+        ("snowflake", "analytics", "public", "orders"),
+        ("snowflake", "analytics", "public", "customers"),
         # products_view's catalog is None → falls back to conn1.database = "analytics".
-        "default/snowflake/1700000000/analytics/public/products",
+        ("snowflake", "analytics", "public", "products"),
     }
 
 
@@ -660,7 +621,7 @@ def test_source_process_output_is_omni_v01_topic():
         if e["typeName"] == "Process"
         and e["attributes"]["qualifiedName"] == f"{CONN_QN}/process/source/topic/mod1/orders"
     )
-    assert p["relationshipAttributes"]["outputs"] == [{
+    assert p["attributes"]["outputs"] == [{
         "typeName": "OmniV01Topic",
         "uniqueAttributes": {"qualifiedName": f"{CONN_QN}/model/mod1/topic/orders"},
     }]
@@ -789,7 +750,6 @@ def test_source_process_deduped_to_shared_topic():
     result = OmniMetadataTransformer(
         connection_epoch_ms=EPOCH,
         atlan_source_connection_map={"c1": "default/snowflake/1700"},
-        source_type_resolver=_StubSourceTypeResolver(response="Table"),
     ).transform(_wb_snapshot(overridden=False))
     source_procs = [
         e for e in result if e["typeName"] == "Process"
@@ -798,7 +758,7 @@ def test_source_process_deduped_to_shared_topic():
     assert len(source_procs) == 1
     assert source_procs[0]["attributes"]["qualifiedName"] \
         == f"{CONN_QN}/process/source/topic/shared1/orders"
-    assert source_procs[0]["relationshipAttributes"]["outputs"][0]["uniqueAttributes"]["qualifiedName"] \
+    assert source_procs[0]["attributes"]["outputs"][0]["uniqueAttributes"]["qualifiedName"] \
         == f"{CONN_QN}/model/shared1/topic/orders"
 
 
@@ -856,12 +816,8 @@ def test_models_emitted_parent_before_child():
         {"id": "wb1", "name": "WB", "modelKind": "WORKBOOK", "baseModelId": "shared1"},
         {"id": "shared1", "modelKind": "SHARED"},
     ])
-    out = transform()  # uses the default stub resolver
-    # transform() uses the module-level SNAPSHOT fixture, so I need to run
-    # the transform here directly against our minimal snapshot:
     out = OmniMetadataTransformer(
         connection_epoch_ms=EPOCH,
-        source_type_resolver=_StubSourceTypeResolver(response="Table"),
     ).transform(snap)
     order = _emitted_order(out)
     assert order.index("shared1") < order.index("wb1"), order
@@ -883,7 +839,6 @@ def test_models_emitted_chain_depth_3_order():
     ])
     out = OmniMetadataTransformer(
         connection_epoch_ms=EPOCH,
-        source_type_resolver=_StubSourceTypeResolver(response="Table"),
     ).transform(snap)
     order = _emitted_order(out)
     assert order.index("shared") < order.index("ext") < order.index("wb"), order
@@ -899,7 +854,6 @@ def test_models_with_schema_base_treated_as_root():
     ])
     out = OmniMetadataTransformer(
         connection_epoch_ms=EPOCH,
-        source_type_resolver=_StubSourceTypeResolver(response="Table"),
     ).transform(snap)
     order = _emitted_order(out)
     assert order == ["shared1"]  # schema1 is filtered, shared1 emits
@@ -915,14 +869,13 @@ def test_models_topo_sort_cycle_falls_back_without_dropping():
     ])
     out = OmniMetadataTransformer(
         connection_epoch_ms=EPOCH,
-        source_type_resolver=_StubSourceTypeResolver(response="Table"),
     ).transform(snap)
     order = _emitted_order(out)
     assert sorted(order) == ["a", "b"], "cycle must not drop models"
 
 
 # ---------------------------------------------------------------------------
-# 0.4.5 — source typeName via Atlan catalog resolver
+# Source-lineage fixtures
 # ---------------------------------------------------------------------------
 
 def _source_snapshot() -> dict:
@@ -944,82 +897,63 @@ def _source_snapshot() -> dict:
     }
 
 
-def test_source_input_type_comes_from_resolver_not_hardcoded_table():
-    """CCI's bug: 32 of 57 lineage inputs on 2026-10-28 were Redshift Views
-    but we emitted `typeName: Table`, and Atlan's publisher 404'd on each.
-    Resolver must drive the type."""
-    resolver = _StubSourceTypeResolver(response={
-        "default/redshift/x/analytics/public/orders": "View",
-    })
-    out = OmniMetadataTransformer(
-        connection_epoch_ms=EPOCH,
-        atlan_source_connection_map={"c1": "default/redshift/x"},
-        source_type_resolver=resolver,
-    ).transform(_source_snapshot())
-    procs = [e for e in out if e["typeName"] == "Process"
-             and e["attributes"]["qualifiedName"].startswith(f"{CONN_QN}/process/source/")]
-    assert len(procs) == 1
-    inputs = procs[0]["relationshipAttributes"]["inputs"]
-    assert len(inputs) == 1
-    assert inputs[0]["typeName"] == "View", (
-        f"expected typeName from resolver, got {inputs[0]['typeName']}"
+# ---------------------------------------------------------------------------
+# Lineage records carry their connection; source lineage resolves through ARS
+# ---------------------------------------------------------------------------
+
+def _ars_snapshot() -> dict:
+    """One topic over two warehouse objects whose names keep source case."""
+    snap = _source_snapshot()
+    snap["topics"][0]["viewSources"] = [
+        {"viewName": "v1", "tableName": "Orders", "schema": "PUBLIC", "catalog": "Analytics"},
+        {"viewName": "v2", "tableName": "orders_v", "schema": "PUBLIC", "catalog": None},
+    ]
+    return snap
+
+
+def _source_process(out: list[dict]) -> dict:
+    return next(
+        e for e in out if e["typeName"] == "Process"
+        and e["attributes"]["qualifiedName"].startswith(f"{CONN_QN}/process/source/")
     )
 
 
-def test_source_dropped_when_resolver_returns_none():
-    """Resolver answers None (QN not in Atlan's catalog). We SKIP that
-    source rather than guess `Table` — the hard-code was the bug.
-    The Process still emits because at least one source resolved; if ALL
-    sources are missing, the Process is skipped entirely (no input_refs)."""
-    resolver = _StubSourceTypeResolver(response=None)
+def test_both_lineage_process_kinds_carry_connection_qualified_name():
+    """Without it, deleting the Omni connection (or a connection-scoped
+    delete) leaves the lineage Processes behind as orphans."""
+    out = transform(atlan_source_connection_map=SOURCE_MAP)
+    processes = [e for e in out if e["typeName"] == "Process"]
+    kinds = {p["attributes"]["qualifiedName"].split("/process/")[1].split("/")[0]
+             for p in processes}
+    assert kinds == {"topic", "source"}
+    for p in processes:
+        assert p["attributes"]["connectionQualifiedName"] == CONN_QN, p
+
+
+def test_source_process_inputs_are_ars_refs_in_source_case():
+    """Warehouse inputs are resolved by publish (ARS), not by an Atlas lookup
+    at extract time: no API key, only live assets match, and no hand-built
+    warehouse qualifiedName is relied on. ARS matches names exactly, so the
+    source's case is kept."""
     out = OmniMetadataTransformer(
         connection_epoch_ms=EPOCH,
-        atlan_source_connection_map={"c1": "default/redshift/x"},
-        source_type_resolver=resolver,
-    ).transform(_source_snapshot())
-    source_procs = [e for e in out if e["typeName"] == "Process"
-                    and e["attributes"]["qualifiedName"].startswith(f"{CONN_QN}/process/source/")]
-    assert source_procs == [], "all-missing-sources must emit no Process"
-
-
-def test_source_skipped_when_resolver_not_provided():
-    """Local dev: no Atlan creds, no resolver. Source lineage emits nothing
-    rather than hard-coding `Table`. The existing suite relies on this
-    because many tests don't pass a resolver."""
-    out = OmniMetadataTransformer(
-        connection_epoch_ms=EPOCH,
-        atlan_source_connection_map={"c1": "default/snowflake/1700"},
-        # no source_type_resolver=
-    ).transform(_source_snapshot())
-    source_procs = [e for e in out if e["typeName"] == "Process"
-                    and e["attributes"]["qualifiedName"].startswith(f"{CONN_QN}/process/source/")]
-    assert source_procs == []
-
-
-def test_source_resolver_mixed_types_in_same_schema():
-    """CCI's real shape: same schema, some objects are Tables, others Views.
-    Emit each with its own correct type."""
-    resolver = _StubSourceTypeResolver(response={
-        "default/redshift/x/analytics/public/orders": "Table",
-        "default/redshift/x/analytics/public/customers_view": "View",
-    })
-    snap = _source_snapshot()
-    snap["topics"][0]["viewSources"].append({
-        "viewName": "v2",
-        "tableName": "customers_view",
-        "schema": "public",
-        "catalog": "analytics",
-    })
-    out = OmniMetadataTransformer(
-        connection_epoch_ms=EPOCH,
-        atlan_source_connection_map={"c1": "default/redshift/x"},
-        source_type_resolver=resolver,
-    ).transform(snap)
-    proc = next(e for e in out if e["typeName"] == "Process"
-                and e["attributes"]["qualifiedName"].startswith(f"{CONN_QN}/process/source/"))
-    by_qn = {i["uniqueAttributes"]["qualifiedName"]: i["typeName"]
-             for i in proc["relationshipAttributes"]["inputs"]}
-    assert by_qn == {
-        "default/redshift/x/analytics/public/orders": "Table",
-        "default/redshift/x/analytics/public/customers_view": "View",
-    }
+        atlan_source_connection_map={"c1": "default/redshift/1715940367"},
+    ).transform(_ars_snapshot())
+    p = _source_process(out)
+    assert "relationshipAttributes" not in p
+    assert p["attributes"]["outputs"] == [{
+        "typeName": "OmniV01Topic",
+        "uniqueAttributes": {"qualifiedName": f"{CONN_QN}/model/m1/topic/orders"},
+    }]
+    identities = [i["attributes"]["arsIdentity"] for i in p["attributes"]["inputs"]]
+    assert [i["components"] for i in identities] == [
+        {"connectorType": "redshift", "databaseName": "Analytics",
+         "schemaName": "PUBLIC", "name": "Orders"},
+        # A view without a catalog falls back to the Omni connection's database.
+        {"connectorType": "redshift", "databaseName": "analytics",
+         "schemaName": "PUBLIC", "name": "orders_v"},
+    ]
+    for ident in identities:
+        assert ident["matchTypeNames"] == ["Table", "View", "MaterialisedView"]
+        assert ident["lookupResultHandling"] == "arg_max"
+        assert ident["noMatchAction"] == "drop"

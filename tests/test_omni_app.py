@@ -149,6 +149,24 @@ def test_entities_written_one_file_per_type(tmp_path):
     assert [r["attributes"]["qualifiedName"] for r in rows] == ["a", "c"]
 
 
+def test_ars_entities_are_routed_to_resolvable(tmp_path):
+    """Publish resolves ARS refs only in transformed/resolvable/*.json (flat,
+    not nested); an ARS-bearing entity anywhere else reaches Atlas
+    unresolved and is rejected."""
+    ars_process = {
+        "typeName": "Process",
+        "attributes": {"inputs": [{"typeName": "Table",
+                                   "attributes": {"arsIdentity": {"components": {}}}}]},
+    }
+    plain_process = {"typeName": "Process", "attributes": {"qualifiedName": "p"}}
+    written = write_entities_by_type(str(tmp_path), [ars_process, plain_process])
+    assert {name: count for name, (_, count) in written.items()} == {
+        "resolvable": 1,
+        "Process": 1,
+    }
+    assert written["resolvable"][0] == str(tmp_path / "resolvable" / "0.json")
+
+
 # --- the crawl task -----------------------------------------------------------
 
 
@@ -164,15 +182,12 @@ async def _run_task(resolved=RESOLVED, transform_entities=None):
     with (
         patch.object(OmniApp, "context", ctx, create=True),
         patch("app.omni_app.ClientClass") as client_ctor,
-        patch("app.omni_app.AtlanCatalogResolver") as resolver_ctor,
         patch("app.omni_app.OmniMetadataTransformer") as transformer_ctor,
     ):
         client_ctor.return_value.fetch_snapshot.return_value = SNAPSHOT
         client_ctor.return_value._forbidden_model_ids = ["m1", "m2"]
         client_ctor.return_value._failures = {"topic_detail": 3, "model_yaml": 0}
         client_ctor.return_value._stats = {}
-        resolver_ctor.return_value.enabled = False
-        resolver_ctor.return_value.stats = {}
         transformer_ctor.return_value.transform.return_value = entities
         out = await app.extract_and_transform(
             ExtractTransformInput(
@@ -181,12 +196,12 @@ async def _run_task(resolved=RESOLVED, transform_entities=None):
                 atlan_source_connection_map={"c1": "default/snowflake/1"},
             )
         )
-    return out, ctx, client_ctor, resolver_ctor, transformer_ctor
+    return out, ctx, client_ctor, transformer_ctor
 
 
 @pytest.mark.asyncio
 async def test_task_builds_client_from_resolved_credentials():
-    _, ctx, client_ctor, _, _ = await _run_task()
+    _, ctx, client_ctor, _ = await _run_task()
     ctx.resolve_credential_raw_or_inline.assert_awaited_once()
     loaded = client_ctor.call_args.kwargs["credentials"]
     assert loaded["host"] == "https://org.omniapp.co/api"
@@ -198,15 +213,14 @@ async def test_task_builds_client_from_resolved_credentials():
 async def test_task_uses_a_per_run_client_and_closes_it():
     """One worker runs several activities at once; a shared client would send
     one org's requests with another org's token."""
-    _, _, client_ctor, resolver_ctor, _ = await _run_task()
+    _, _, client_ctor, _ = await _run_task()
     client_ctor.assert_called_once()
     client_ctor.return_value.close.assert_called_once()
-    resolver_ctor.return_value.close.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_task_passes_form_settings_to_transformer():
-    _, _, _, _, transformer_ctor = await _run_task()
+    _, _, _, transformer_ctor = await _run_task()
     kwargs = transformer_ctor.call_args.kwargs
     assert kwargs["connection_epoch_ms"] == "1747156800000"
     assert kwargs["atlan_source_connection_map"] == {"c1": "default/snowflake/1"}
@@ -216,7 +230,7 @@ async def test_task_passes_form_settings_to_transformer():
 async def test_task_output_carries_failure_counts():
     # Task results are what the workflow history shows; a run that reports
     # success but swallowed errors must be visible there, not only in logs.
-    out, _, _, _, _ = await _run_task()
+    out, _, _, _ = await _run_task()
     assert out.fetch_failures == {"topic_detail": 3, "model_yaml": 0}
     assert out.forbidden_models_total == 2
     assert [(f.type_name, f.record_count) for f in out.files] == [("OmniV01Folder", 1)]
@@ -228,7 +242,7 @@ async def test_secret_reaches_neither_task_output_nor_written_files():
     # Even if an entity echoed the resolved credential back, the task output
     # must carry only counts and file references. The written file is checked
     # too, so a regression that writes the credential dict out is caught.
-    out, _, _, _, _ = await _run_task()
+    out, _, _, _ = await _run_task()
     assert "tok-secret" not in out.model_dump_json()
     for f in out.files:
         assert "tok-secret" not in open(f.file.local_path, encoding="utf-8").read()

@@ -134,7 +134,8 @@ class ExtractTransformInput(Input):
 
 
 class TransformedFile(BaseModel):
-    """One ``<typeName>/result-0.json`` file the transform wrote."""
+    """One file the transform wrote: ``<typeName>/result-0.json``, or
+    ``resolvable/0.json`` when ``type_name`` is ``"resolvable"``."""
 
     model_config = ConfigDict(frozen=True)
 
