@@ -1,0 +1,159 @@
+{
+  "fields": [
+    {
+      "contract": "OmniRunInput",
+      "field": "app_name",
+      "required": null,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "atlan_source_connection_map",
+      "required": false,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "connection",
+      "required": false,
+      "status": "active",
+      "type": "ConnectionRef"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "correlation_id",
+      "required": null,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "crawl_only_content_backed_workbooks",
+      "required": false,
+      "status": "active",
+      "type": "bool"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "credential_guid",
+      "required": false,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "credentials",
+      "required": false,
+      "status": "active",
+      "type": "InlineCredentials"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "max_concurrency",
+      "required": false,
+      "status": "active",
+      "type": "int"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "max_pages",
+      "required": false,
+      "status": "active",
+      "type": "int | None"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "omni_app_credential",
+      "required": false,
+      "status": "active",
+      "type": "CredentialRef | None"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "page_size",
+      "required": false,
+      "status": "active",
+      "type": "int"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "rate_limit_rpm",
+      "required": false,
+      "status": "active",
+      "type": "int"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "workflow_id",
+      "required": false,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunInput",
+      "field": "workflow_slug",
+      "required": null,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "artifacts",
+      "required": null,
+      "status": "active",
+      "type": "dict[str, Any] | None"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "connection_qualified_name",
+      "required": false,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "current_state_prefix",
+      "required": false,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "entity_count",
+      "required": false,
+      "status": "active",
+      "type": "int"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "metrics",
+      "required": null,
+      "status": "active",
+      "type": "dict[str, Any] | None"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "publish_state_prefix",
+      "required": false,
+      "status": "active",
+      "type": "str"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "status",
+      "required": null,
+      "status": "active",
+      "type": "OutputStatus"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "transformed_data_prefix",
+      "required": false,
+      "status": "active",
+      "type": "str"
+    }
+  ],
+  "version": 2
+}

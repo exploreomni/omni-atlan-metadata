@@ -51,7 +51,7 @@ def _epoch_ms(value: Any) -> int | None:
     try:
         parsed = datetime.fromisoformat(str(value))
     except (ValueError, TypeError):
-        logger.warning("sourceUpdatedAt: unparseable datetime %r; dropping.", value)
+        logger.warning("sourceUpdatedAt: unparseable datetime %r; dropping.", value, exc_info=True)
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
@@ -243,9 +243,10 @@ class OmniMetadataTransformer:
         if len(ordered_ids) != len(by_id):
             missing = [m for m in models if m.get("id") and str(m["id"]) not in ordered_ids]
             logger.warning(
-                "model topological sort found a cycle or orphan; "
-                f"falling back to input order for {len(missing)} model(s). "
-                "This should never happen on real Omni data — investigate."
+                "model topological sort found a cycle or orphan; falling back to "
+                "input order for %s model(s). This should never happen on real "
+                "Omni data — investigate.",
+                len(missing),
             )
             # Append the leftovers in input order so we still emit everything.
             for m in missing:

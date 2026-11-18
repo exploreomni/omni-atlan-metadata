@@ -935,7 +935,7 @@ def test_module_imports():
     or signature error in it."""
     import app.typedefs  # noqa: F401
     import app.client    # noqa: F401
-    import app.activities  # noqa: F401
+    import app.omni_app  # noqa: F401
     import app.handler  # noqa: F401
 
 
@@ -987,7 +987,7 @@ def test_module_imports():
     error in it -- a removed attribute once left an orphaned _str() call."""
     import app.typedefs  # noqa: F401
     import app.client  # noqa: F401
-    import app.activities  # noqa: F401
+    import app.omni_app  # noqa: F401
     import app.handler  # noqa: F401
 
 
@@ -1133,9 +1133,12 @@ def _mock_yaml(model_id: str, files: dict, mode: str = "combined"):
 
 
 def _capture(monkeypatch, level: str) -> list[str]:
+    # Log calls are %-style, so the message and its args arrive separately;
+    # render them the way the logger does.
     lines: list[str] = []
     monkeypatch.setattr(
-        f"app.client.logger.{level}", lambda msg, *a, **k: lines.append(str(msg))
+        f"app.client.logger.{level}",
+        lambda msg, *a, **k: lines.append(str(msg) % a if a else str(msg)),
     )
     return lines
 

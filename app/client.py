@@ -351,7 +351,7 @@ class ClientClass:
         just makes the swallow observable.
         """
         self._failures[category] = self._failures.get(category, 0) + 1
-        logger.warning(f"omni fetch failure ({category}) {context}: {exc!r}")
+        logger.warning("omni fetch failure (%s) %s: %r", category, context, exc)
 
     def load_credentials(self, credentials: dict[str, Any]) -> None:
         # Accept both credential shapes:
@@ -500,9 +500,10 @@ class ClientClass:
                         0.0, _FORBIDDEN_RECHECK_JITTER_SECONDS
                     )
                     logger.info(
-                        f"Omni 403 for {path} (body not a known-permanent "
-                        f"marker); re-checking once in {delay:.1f}s before "
-                        f"treating it as forbidden."
+                        "Omni 403 for %s (body not a known-permanent marker); re-checking "
+                        "once in %.1fs before treating it as forbidden.",
+                        path,
+                        delay
                     )
                     time.sleep(delay)
                     continue
@@ -526,9 +527,13 @@ class ClientClass:
                     except ValueError:
                         delay = (2**attempt) + random.uniform(0.0, 0.5)
                     logger.warning(
-                        f"Omni rate limit hit for {path}. Retrying in {delay:.2f}s "
-                        f"(attempt {attempt + 1}/{max_rate_limit_retries}, "
-                        f"retry_after={retry_after!r})."
+                        "Omni rate limit hit for %s. Retrying in %.2fs (attempt %s/%s, "
+                        "retry_after=%r).",
+                        path,
+                        delay,
+                        attempt + 1,
+                        max_rate_limit_retries,
+                        retry_after
                     )
                     time.sleep(delay)
                     attempt += 1
@@ -630,9 +635,11 @@ class ClientClass:
                 if exc.status_code != 400 or effective_page_size <= 1:
                     raise
                 effective_page_size = max(1, effective_page_size // 2)
+                # conformance: ignore[L004] an expected 400 handled by halving the page; the message carries the cause
                 logger.warning(
-                    f"Listing call rejected pageSize; halving to "
-                    f"{effective_page_size} and retrying ({exc})."
+                    "Listing call rejected pageSize; halving to %s and retrying (%s).",
+                    effective_page_size,
+                    exc
                 )
                 continue
             records, cursor = self._paginate(response)
@@ -873,10 +880,13 @@ class ClientClass:
         except OmniForbiddenError as exc:
             self._failures["model_yaml_forbidden"] += 1
             self._forbidden_model_ids.append(str(model_id))
+            # conformance: ignore[L004] an expected per-model 403; a traceback per model floods the log on orgs with thousands of them
             logger.warning(
-                f"omni model YAML forbidden (model_id={model_id}): 403 again on "
-                f"re-check; skipping this model's topics. Not counted toward the "
-                f"model-YAML abort threshold. body={exc.body!r}"
+                "omni model YAML forbidden (model_id=%s): 403 again on re-check; "
+                "skipping this model's topics. Not counted toward the model-YAML "
+                "abort threshold. body=%r",
+                model_id,
+                exc.body
             )
             return None
         except Exception as exc:
@@ -920,9 +930,12 @@ class ClientClass:
             try:
                 payload = self.get_model_yaml(owner_id, mode="combined")
             except Exception as exc:
+                # conformance: ignore[L004] an expected fallback to the per-model probe; the message carries the cause
                 logger.warning(
-                    f"omni owner YAML not readable for topic-hash comparison "
-                    f"(owner_model_id={owner_id}): {exc!r}; keeping per-model probe."
+                    "omni owner YAML not readable for topic-hash comparison "
+                    "(owner_model_id=%s): %r; keeping per-model probe.",
+                    owner_id,
+                    exc
                 )
                 self._record_shared_topic_hashes(owner_id, {})
                 return None
@@ -1276,8 +1289,10 @@ class ClientClass:
                 self._unresolved_views_logged.add(key)
                 self._stats["topic_unresolved_views"] += 1
         logger.warning(
-            f"topic detail not derivable locally {context}: unresolved view(s) "
-            f"{list(unresolved)}; falling back to the topic API."
+            "topic detail not derivable locally %s: unresolved view(s) %s; "
+            "falling back to the topic API.",
+            context,
+            list(unresolved)
         )
 
     def _fetch_topic_detail_cached(
@@ -1503,7 +1518,7 @@ class ClientClass:
         self._forbidden_model_ids = []
         self._yaml_parse_cache = {}
         connections = self.list_connections()
-        logger.info(f"fetch_snapshot: {len(connections)} connections")
+        logger.info("fetch_snapshot: %s connections", len(connections))
 
         if model_kinds:
             models = []
@@ -1519,7 +1534,7 @@ class ClientClass:
                     models.append(row)
         else:
             models = self._collect_paginated(self.list_models, page_size, max_pages)
-        logger.info(f"fetch_snapshot: {len(models)} models listed")
+        logger.info("fetch_snapshot: %s models listed", len(models))
 
         # Populate the per-run lookup used by _walk_to_shared_owner to climb
         # the baseModelId chain from an inherited topic to its true SHARED
@@ -1528,10 +1543,10 @@ class ClientClass:
         self._model_lookup = {str(m["id"]): m for m in models if m.get("id")}
 
         folders = self._collect_paginated(self.list_folders, page_size, max_pages)
-        logger.info(f"fetch_snapshot: {len(folders)} folders listed")
+        logger.info("fetch_snapshot: %s folders listed", len(folders))
 
         documents = self._collect_paginated(self.list_documents, page_size, max_pages)
-        logger.info(f"fetch_snapshot: {len(documents)} documents listed")
+        logger.info("fetch_snapshot: %s documents listed", len(documents))
 
         # Document details run FIRST: they name the models a dashboard tile
         # actually reads, which is what lets us skip the YAML fan-out for every
@@ -1555,7 +1570,7 @@ class ClientClass:
                 done_docs += 1
                 if done_docs % 10 == 0 or done_docs == total_docs:
                     logger.info(
-                        f"fetch_snapshot progress: docs {done_docs}/{total_docs}"
+                        "fetch_snapshot progress: docs %s/%s", done_docs, total_docs
                     )
 
         # Drop content-less workbook models before the YAML fan-out. Every
@@ -1579,10 +1594,12 @@ class ClientClass:
             and crawl_only_content_backed_workbooks
         ):
             logger.warning(
-                f"document-detail fetch failed for {doc_failures}/{len(documents)} "
-                f"documents; document_model_ids is incomplete. Degrading "
-                f"crawl_only_content_backed_workbooks to False for this run so "
-                f"named workbooks are not dropped on incomplete evidence."
+                "document-detail fetch failed for %s/%s documents; "
+                "document_model_ids is incomplete. Degrading "
+                "crawl_only_content_backed_workbooks to False for this run so "
+                "named workbooks are not dropped on incomplete evidence.",
+                doc_failures,
+                len(documents)
             )
             crawl_only_content_backed_workbooks = False
 
@@ -1593,8 +1610,11 @@ class ClientClass:
             )
         ]
         logger.info(
-            f"fetch_snapshot: fetching topics for {len(topic_models)}/{len(models)} "
-            f"models ({len(models) - len(topic_models)} content-less workbooks skipped)"
+            "fetch_snapshot: fetching topics for %s/%s models (%s "
+            "content-less workbooks skipped)",
+            len(topic_models),
+            len(models),
+            len(models) - len(topic_models)
         )
 
         # SHARED models first (stable: relative order otherwise unchanged), so
@@ -1621,20 +1641,22 @@ class ClientClass:
                     # by a run that times out mid-pass — which is exactly the
                     # run whose failure counts you need.
                     logger.info(
-                        f"fetch_snapshot progress: models {done_models}/{total_models}, "
-                        f"topics_so_far={len(topics)}, "
-                        f"topic_detail_cached={len(self._topic_detail_cache)}, "
-                        f"topic_detail_404_keys_cached="
-                        f"{self._stats['topic_detail_404_keys_cached']}, "
-                        f"topic_detail_probe_b_skipped="
-                        f"{self._stats['topic_detail_probe_b_skipped']}, "
-                        f"topic_unresolved_views="
-                        f"{self._stats['topic_unresolved_views']}, "
-                        f"failures={{"
-                        f"model_yaml={self._failures['model_yaml']}, "
-                        f"model_yaml_forbidden={self._failures['model_yaml_forbidden']}, "
-                        f"topic_detail={self._failures['topic_detail']}, "
-                        f"document_detail={self._failures['document_detail']}}}"
+                        "fetch_snapshot progress: models %s/%s, topics_so_far=%s, "
+                        "topic_detail_cached=%s, topic_detail_404_keys_cached=%s, "
+                        "topic_detail_probe_b_skipped=%s, topic_unresolved_views=%s, "
+                        "failures=(model_yaml=%s, model_yaml_forbidden=%s, "
+                        "topic_detail=%s, document_detail=%s)",
+                        done_models,
+                        total_models,
+                        len(topics),
+                        len(self._topic_detail_cache),
+                        self._stats['topic_detail_404_keys_cached'],
+                        self._stats['topic_detail_probe_b_skipped'],
+                        self._stats['topic_unresolved_views'],
+                        self._failures['model_yaml'],
+                        self._failures['model_yaml_forbidden'],
+                        self._failures['topic_detail'],
+                        self._failures['document_detail']
                     )
 
         # Threshold check: abort BEFORE the transformer runs if the model pass
@@ -1655,17 +1677,20 @@ class ClientClass:
                     retryable=True,
                 )
         logger.info(
-            f"fetch_snapshot failures: "
-            f"model_yaml={self._failures['model_yaml']}/{total_models} "
-            f"model_yaml_forbidden={self._failures['model_yaml_forbidden']} "
-            f"override_probe={self._failures['override_probe']} "
-            f"topic_detail={self._failures['topic_detail']} "
-            f"document_detail={self._failures['document_detail']}/{len(documents)} "
-            f"stats: "
-            f"topic_detail_404_keys_cached={self._stats['topic_detail_404_keys_cached']} "
-            f"topic_detail_probe_b_skipped="
-            f"{self._stats['topic_detail_probe_b_skipped']} "
-            f"topic_unresolved_views={self._stats['topic_unresolved_views']}"
+            "fetch_snapshot failures: model_yaml=%s/%s "
+            "model_yaml_forbidden=%s override_probe=%s topic_detail=%s "
+            "document_detail=%s/%s stats: topic_detail_404_keys_cached=%s "
+            "topic_detail_probe_b_skipped=%s topic_unresolved_views=%s",
+            self._failures['model_yaml'],
+            total_models,
+            self._failures['model_yaml_forbidden'],
+            self._failures['override_probe'],
+            self._failures['topic_detail'],
+            self._failures['document_detail'],
+            len(documents),
+            self._stats['topic_detail_404_keys_cached'],
+            self._stats['topic_detail_probe_b_skipped'],
+            self._stats['topic_unresolved_views']
         )
         # Now that 403 "You do not have permission" skips the recheck and the
         # per-model permissions path is understood (CCI has 2,800 of 6,163
@@ -1686,10 +1711,11 @@ class ClientClass:
             )
         if self._forbidden_model_ids:
             logger.warning(
-                f"fetch_snapshot: {len(self._forbidden_model_ids)} model(s) "
-                f"returned 403 for their YAML and were skipped (token scope): "
-                f"{self._forbidden_model_ids[:20]}"
-                f"{' ...' if len(self._forbidden_model_ids) > 20 else ''}"
+                "fetch_snapshot: %s model(s) returned 403 for their YAML and were "
+                "skipped (token scope): %s%s",
+                len(self._forbidden_model_ids),
+                self._forbidden_model_ids[:20],
+                ' ...' if len(self._forbidden_model_ids) > 20 else ''
             )
 
         for model in models:
@@ -1698,8 +1724,13 @@ class ClientClass:
             doc["updatedAt"] = _parse_dt(doc.get("updatedAt"))
 
         logger.info(
-            f"fetch_snapshot done: connections={len(connections)} models={len(models)} "
-            f"folders={len(folders)} documents={len(documents)} topics={len(topics)}"
+            "fetch_snapshot done: connections=%s models=%s folders=%s "
+            "documents=%s topics=%s",
+            len(connections),
+            len(models),
+            len(folders),
+            len(documents),
+            len(topics)
         )
 
         return {

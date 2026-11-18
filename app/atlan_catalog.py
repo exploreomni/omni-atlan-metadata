@@ -145,13 +145,15 @@ class AtlanCatalogResolver:
             resp = self._get_client().post("/api/meta/search/indexsearch", json=payload)
         except httpx.HTTPError as exc:
             self._stats["errors"] += 1
-            logger.warning(f"atlan catalog resolve error for {qualified_name}: {exc!r}")
+            logger.warning("atlan catalog resolve error for %s: %r", qualified_name, exc, exc_info=True)
             return None
         if resp.status_code >= 400:
             self._stats["errors"] += 1
             logger.warning(
-                f"atlan catalog resolve non-2xx for {qualified_name}: "
-                f"{resp.status_code} {resp.text[:200]!r}"
+                "atlan catalog resolve non-2xx for %s: %s %r",
+                qualified_name,
+                resp.status_code,
+                resp.text[:200]
             )
             return None
         try:

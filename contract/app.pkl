@@ -1,0 +1,124 @@
+// Source of truth for the app's setup form, credential form, AE manifest and
+// typed input model (app/generated/), and the repo-root app.yaml.
+// Regenerate after any change:  cd contract && pkl eval -m .. app.pkl
+amends "@app-contract-toolkit/App.pkl"
+
+import "@app-contract-toolkit/Connectors.pkl"
+import "@app-contract-toolkit/Widgets.pkl"
+
+emitAppYaml = true
+// atlan.yaml is hand-maintained; see the comment at the top of that file.
+emitAtlanYaml = false
+
+name = "omni-app"
+displayName = "Omni"
+connector = new Connectors.Type {
+  value = "omni"
+  category = "bi"
+}
+icon = "https://atlan-public.s3.eu-west-1.amazonaws.com/logos_and_icons/omni_logo.jpg"
+appId = "019e518e-7294-7ef3-8b02-2ebc1f7faaf0"
+// The credential form keeps the name the existing Omni credentials are stored
+// under, so connections created on the Argo package keep working.
+connectorConfigName = "atlan-connectors-omni"
+credentialConnectorType = "rest"
+argoPackageNames { "@omni/omni" }
+
+pipeline {
+  extract {
+    // The workflow's own ceiling; the crawl task's 8h start-to-close sits
+    // inside it.
+    errorHandling = new ErrorHandlingConfig {
+      startToCloseTimeoutSeconds = 86400
+    }
+  }
+}
+
+credentialCommonFields {
+  new FieldSpec {
+    name = "host"
+    displayName = "Omni API base URL"
+    placeholder = "https://your-org.omniapp.co/api"
+    helpText = "Enter the Omni API base URL without a trailing '/'. Format: https://<your-org>.omniapp.co/api."
+    width = 8
+  }
+}
+
+credentialAuthOptions {
+  ["apikey"] = new AuthOption {
+    label = "API Key"
+    fields {
+      new FieldSpec {
+        name = "password"
+        displayName = "API key"
+        placeholder = "Omni API key"
+        helpText = "Generate an API key in Omni under Settings → API Keys."
+        sensitive = true
+        width = 8
+      }
+    }
+  }
+}
+
+uiConfig {
+  tasks {
+    ["Credential"] {
+      description = "Provide Omni API credentials"
+      inputs {
+        ["credential-guid"] = new Widgets.CredentialInput {
+          title = "Omni Credential"
+          credType = "atlan-connectors-omni"
+        }
+      }
+    }
+    ["Connection"] {
+      description = "Name this Omni connection"
+      inputs {
+        ["connection"] = new Widgets.ConnectionCreator {
+          title = "Connection Name"
+          placeholderText = "omni-prod"
+        }
+      }
+    }
+    ["Metadata"] {
+      description = "Extraction settings"
+      inputs {
+        ["page_size"] = new Widgets.NumericInput {
+          title = "Page size"
+          helpText = "Records per page when calling Omni's list endpoints. Default 50."
+          default = 50
+          width = 4
+        }
+        ["max_concurrency"] = new Widgets.NumericInput {
+          title = "Max concurrent requests"
+          helpText = "Concurrent workers for per-model YAML and per-document detail fetches. The rate limit below still applies. Default 10."
+          default = 10
+          width = 4
+        }
+        ["rate_limit_rpm"] = new Widgets.NumericInput {
+          title = "Rate limit (requests/min)"
+          helpText = "Per-minute request cap for Omni's API. Lower it if your Omni org has a tighter limit. Default 60."
+          default = 60
+          width = 4
+        }
+        ["atlan_source_connection_map"] = new Widgets.TextInput {
+          title = "Atlan source-connection map (optional)"
+          helpText = "JSON object mapping an Omni connectionId to an Atlan source-connection qualifiedName, for warehouse → Omni topic lineage. Leave empty to skip source-side lineage."
+          placeholderText = "{\"snow-prod-uuid\": \"default/snowflake/1234567890\"}"
+          width = 8
+        }
+        ["preflight-check"] = new Widgets.SageV2 {
+          title = ""
+          checks {
+            new Dynamic {
+              id = 1
+              name = "connection"
+              title = "Omni connection"
+              loaderText = "Validating the Omni base URL and API key"
+            }
+          }
+        }
+      }
+    }
+  }
+}
