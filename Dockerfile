@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-ARG BASE_IMAGE=registry.atlan.com/public/app-runtime-base:3
+# Pinned by digest so a rebuild gets the same scanned base; bump deliberately.
+ARG BASE_IMAGE=registry.atlan.com/public/app-runtime-base:3@sha256:3a905402b8a0dca4f93b24a40c89a31cf24e24d21a00aa083ec9fdd8a8b0f541
 FROM ${BASE_IMAGE}
 
 WORKDIR /app
