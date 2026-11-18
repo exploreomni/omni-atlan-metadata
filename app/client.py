@@ -233,8 +233,8 @@ _FORBIDDEN_ABORT_MIN_MODELS = 50
 
 # If more than this fraction of model-YAML fetches fail, abort after the
 # model pass — before we spend three hours on a run whose topic side will
-# be inconsistent anyway. Checked in fetch_snapshot with maximum_attempts=1
-# in mind: a late abort costs a full re-crawl.
+# be inconsistent anyway. Checked in fetch_snapshot right after the model
+# pass, so a failing attempt stops before the long document pass.
 _MODEL_YAML_FAILURE_ABORT_THRESHOLD = 0.20
 # Above this share of failed document-detail fetches, document_model_ids is
 # too incomplete to safely delete workbooks, so the aggressive filter is
@@ -1792,8 +1792,7 @@ class ClientClass:
         # lost too much. Prior behaviour was to swallow every failure silently
         # and report success — the 29-minute run that lost 88% of its topics
         # was the sentinel case. Checked here rather than at the end of
-        # fetch_snapshot because with maximum_attempts=1 (see workflow.py) a
-        # late abort costs a full three-hour re-crawl.
+        # fetch_snapshot so a failing attempt stops before the document pass.
         model_failures = self._failures.get("model_yaml", 0)
         if total_models > 0:
             failure_rate = model_failures / total_models

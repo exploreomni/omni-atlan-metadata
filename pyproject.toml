@@ -24,7 +24,8 @@ dev = [
 ]
 
 [tool.poe.tasks]
-# Regenerate atlan.yaml, app.yaml and app/generated/ from contract/app.pkl.
+# Regenerate app.yaml and app/generated/ from contract/app.pkl. atlan.yaml is
+# maintained by hand (emitAtlanYaml = false).
 generate = "bash -c 'cd contract && pkl eval -m .. app.pkl'"
 
 [build-system]

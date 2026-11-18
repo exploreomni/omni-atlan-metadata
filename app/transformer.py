@@ -38,9 +38,9 @@ def _epoch_ms(value: Any) -> int | None:
 
     Atlan's date attributes (e.g. sourceUpdatedAt) are stored as epoch-ms
     integers. Passing an ISO string causes Atlas to reject the whole
-    entity on create — and with `maximum_attempts=1`, one unparseable
-    date fails a three-hour crawl. Return None on any parse failure so a
-    bad field is a missing attribute, not a lost run.
+    entity on create, and one unparseable date would fail a multi-hour
+    crawl. Return None on any parse failure so a bad field is a missing
+    attribute, not a lost run.
 
     A naive datetime is treated as UTC. Reading it in the container's
     local zone would silently mis-timestamp assets by whatever offset the

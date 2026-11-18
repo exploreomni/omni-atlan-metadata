@@ -55,7 +55,9 @@ deploy:
   env:
     ATLAN_APP_MODULE: app.omni_app:OmniApp
   # Stable, non-interruptible capacity: interruptible nodes were reclaimed
-  # mid-crawl on several runs, and a crawl cannot resume.
+  # mid-crawl on several runs. A retry resumes from the last checkpoint,
+  # but each reclaim still costs up to one checkpoint interval and an
+  # attempt.
   workerCapacityType: on_demand
 pools:
   default:
