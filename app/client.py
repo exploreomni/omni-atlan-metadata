@@ -368,7 +368,9 @@ class ClientClass:
             self._yaml_parse_cache[key] = parsed
         return parsed
 
-    def _swallow(self, category: str, context: str, exc: BaseException) -> None:
+    def _swallow(
+        self, category: str, context: str, exc: BaseException, *, final: bool = False
+    ) -> None:
         """Record + log a silently-caught error so it isn't invisible.
 
         The bare `except Exception: return {}` pattern was correct in intent
@@ -379,13 +381,16 @@ class ClientClass:
         """
         self._failures[category] = self._failures.get(category, 0) + 1
         self._tally_for_model(category)
-        # A topic Omni cannot compile (404) is its final answer; anything else
-        # might succeed on another attempt.
-        if not (
-            category == "topic_detail"
-            and isinstance(exc, OmniApiError)
-            and exc.status_code == 404
-        ):
+        # Only a failure another attempt could fix makes the model's crawl
+        # incomplete. A non-retryable Omni answer (a 404 for a topic Omni
+        # cannot compile, a 400, a permanent 403) and a payload that failed
+        # to parse would fail the same way again, so re-crawling the model
+        # on every attempt would only spend the time resume saves.
+        repeats = final or (
+            isinstance(exc, NonRetryableOmniApiError)
+            and not (isinstance(exc, OmniForbiddenError) and not exc.permanent)
+        )
+        if not repeats:
             self._mark_model_incomplete()
         logger.warning("omni fetch failure (%s) %s: %r", category, context, exc)
 
@@ -1513,6 +1518,7 @@ class ClientClass:
                 "topic_detail",
                 f"model_id={model_id} topic={topic_name} (parse)",
                 exc,
+                final=True,
             )
             return {}
 
@@ -1837,6 +1843,7 @@ class ClientClass:
                 f"read any model's YAML. Check its scope on the Omni org, or "
                 f"lower rate_limit_rpm if this looks like a burst refusal. "
                 f"Aborting before transform.",
+                status_code=403,
                 retryable=self._forbidden_permanent < forbidden,
             )
         if self._forbidden_model_ids:

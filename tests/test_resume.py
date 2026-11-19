@@ -202,6 +202,21 @@ def test_a_topic_omni_cannot_compile_does_not_force_a_refetch(monkeypatch):
 
 
 @respx.mock
+def test_a_topic_failure_a_retry_cannot_fix_does_not_force_a_refetch(monkeypatch):
+    """A 400 on a topic's detail will be a 400 again, so re-crawling the
+    model on every attempt would only spend the time resume saves."""
+    _mock_org(topic_status=400)
+    _, reports = _crawl(_client(monkeypatch))
+    assert reports["ok1"]["failures"].get("topic_detail")
+
+    respx.reset()
+    routes = _mock_org()
+    _crawl(_client(monkeypatch), resume=reports)
+
+    assert routes["ok1"].call_count == 0
+
+
+@respx.mock
 def test_a_403_that_may_be_a_burst_is_fetched_again_on_resume(monkeypatch):
     """Omni answers some request bursts with a 403 whose body is not the
     permission message. That verdict must not be replayed as final."""
@@ -243,6 +258,8 @@ def test_a_token_that_can_read_no_model_fails_without_a_retry(monkeypatch):
     with pytest.raises(OmniApiError) as raised:
         _crawl(_client(monkeypatch))
     assert raised.value.retryable is False
+    # Keeps its 403 so the task reports a permission error, not an internal one.
+    assert raised.value.status_code == 403
 
 
 @respx.mock
