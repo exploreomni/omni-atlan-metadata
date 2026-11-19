@@ -292,12 +292,7 @@ class OmniMetadataTransformer:
 
     @staticmethod
     def _ars_table_ref(
-        connector_type: str,
-        connection_qn: str,
-        database: str,
-        schema: str,
-        name: str,
-        fallback_qn: str,
+        connector_type: str, database: str, schema: str, name: str, fallback_qn: str
     ) -> dict[str, Any]:
         """A warehouse-table input resolved by publish (ARS 2.0), not here.
 
@@ -306,9 +301,7 @@ class OmniMetadataTransformer:
         asset over a placeholder, then the newest, and only live cache rows
         match, so a deleted asset sharing the name is never picked. On no
         match the edge is dropped. Names keep the source's case because the
-        lookup compares exactly. The mapped connection is part of the
-        identity, so a table that exists in two connections of the same type
-        links to the one the operator mapped.
+        lookup compares exactly.
         """
         return {
             "typeName": "Table",
@@ -317,7 +310,6 @@ class OmniMetadataTransformer:
                 "arsIdentity": {
                     "components": {
                         "connectorType": connector_type,
-                        "connectionQualifiedName": connection_qn,
                         "databaseName": database,
                         "schemaName": schema,
                         "name": name,
@@ -735,9 +727,7 @@ class OmniMetadataTransformer:
                     continue
                 seen_qns.add(table_qn)
                 input_refs.append(
-                    self._ars_table_ref(
-                        connector_type, atlan_source_qn, catalog, schema, table_name, table_qn
-                    )
+                    self._ars_table_ref(connector_type, catalog, schema, table_name, table_qn)
                 )
 
             if not input_refs:
