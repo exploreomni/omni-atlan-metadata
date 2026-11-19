@@ -1885,3 +1885,13 @@ def test_tls_verification_is_off_only_when_explicitly_turned_off(raw, expected):
         creds["verify_ssl"] = raw
     client = ClientClass(credentials=creds, rpm=0)
     assert client._credentials.verify_ssl is expected
+
+
+@pytest.mark.parametrize("raw", ["", "null", None])
+def test_a_blank_timeout_falls_back_to_the_default(raw):
+    from app.client import ClientClass
+
+    creds = {"omni_base_url": "https://test.omniapp.co/api", "omni_api_token": "tok-test"}
+    if raw is not None:
+        creds["timeout_seconds"] = raw
+    assert ClientClass(credentials=creds, rpm=0)._credentials.timeout_seconds == 30

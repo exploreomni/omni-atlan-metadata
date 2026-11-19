@@ -17,10 +17,12 @@ from application_sdk.credentials import CredentialMap, InlineCredentials
 from application_sdk.credentials.ref import CredentialRef
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-# Argo / form layers can hand booleans over as strings, and bool("false") is
-# True. "null" is in the falsey set because the form has historically sent the
-# literal string "null" for an unset field.
-_FALSEY = ("false", "0", "no", "off", "null", "none", "")
+# Form and manifest layers can hand booleans over as strings, and
+# bool("false") is True. A blank, "null" or "none" means the field was never
+# set (a workflow saved before the field existed sends it blank), so it takes
+# the default rather than reading as false.
+_UNSET = ("", "null", "none")
+_FALSEY = ("false", "0", "no", "off")
 
 
 def to_bool(value: object, default: bool) -> bool:
@@ -28,7 +30,10 @@ def to_bool(value: object, default: bool) -> bool:
         return default
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() not in _FALSEY
+    text = str(value).strip().lower()
+    if text in _UNSET:
+        return default
+    return text not in _FALSEY
 
 
 def _optional_int(value: Any) -> Any:
@@ -106,11 +111,6 @@ class OmniRunInput(Input):
     @field_validator("crawl_only_content_backed_workbooks", mode="before")
     @classmethod
     def _coerce_bool(cls, value: object) -> bool:
-        # A workflow created before the form had this toggle sends it blank;
-        # blank means "not set", so keep the default rather than read it as
-        # false.
-        if isinstance(value, str) and value.strip().lower() in ("", "null", "none"):
-            return True
         return to_bool(value, True)
 
 

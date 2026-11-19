@@ -471,7 +471,10 @@ class ClientClass:
             )
 
         verify_ssl = _verify_ssl_from(credentials.get("verify_ssl"))
-        timeout_seconds = int(credentials.get("timeout_seconds", 30))
+        raw_timeout = credentials.get("timeout_seconds")
+        timeout_seconds = (
+            30 if raw_timeout in (None, "", "null", "None") else int(raw_timeout)
+        )
 
         # Swap in the process-wide per-host limiter now that the base URL is
         # known. All concurrent activities against the same tenant share one

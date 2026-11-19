@@ -157,7 +157,7 @@ def write_entities_by_type(
 ) -> dict[str, tuple[str, int]]:
     """Write one JSONL file per group under ``out_dir``.
 
-    An entity with an ``arsIdentity`` anywhere in it goes to
+    An entity whose lineage inputs or outputs carry an ``arsIdentity`` goes to
     ``resolvable/0.json``; every other entity goes to
     ``<typeName>/result-0.json``. Returns ``{group: (path, record_count)}``.
     """
