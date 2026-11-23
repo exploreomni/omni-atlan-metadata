@@ -79,7 +79,7 @@ ENUM_DEFS: list[EnumDef] = [
     EnumDef.create(name="OmniV01DocumentType", values=["DASHBOARD", "WORKBOOK"]),
     EnumDef.create(
         name="OmniV01Scope",
-        values=["ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED"],
+        values=["ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED", "RESTRICTED"],
     ),
 ]
 

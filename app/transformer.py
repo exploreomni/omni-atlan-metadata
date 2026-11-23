@@ -30,7 +30,10 @@ logger = get_logger(__name__)
 # dropped rather than emitted as invalid enums. Document type is derived
 # deterministically from `hasDashboard`, not normalized from a string.
 _MODEL_KINDS = {"SHARED", "WORKBOOK"}
-_SCOPES = {"ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED"}
+# Omni's API returns documents and folders as RESTRICTED or ORGANIZATION.
+# RESTRICTED needs the OmniV01Scope enum value added in atlanhq/models; a
+# tenant whose enum lacks it rejects the value.
+_SCOPES = {"ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED", "RESTRICTED"}
 
 
 def _epoch_ms(value: Any) -> int | None:

@@ -59,6 +59,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Restricted documents and folders keep their scope.** Omni returns
+  `scope` as `restricted` or `organization`; `restricted` was dropped, so
+  personal and narrowly shared documents arrived with no `omniV01Scope`
+  and could not be filtered. It is now emitted as `RESTRICTED`. This needs
+  the `RESTRICTED` value on the tenant's `OmniV01Scope` enum (atlanhq/models);
+  seed it before deploying this version.
+
 - **`verify_ssl` is parsed as a flag.** A blank value keeps TLS
   verification on, and the string `false` turns it off. Before, a blank
   value turned it off and `"false"` left it on.

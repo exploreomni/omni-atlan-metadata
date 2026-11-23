@@ -1,5 +1,6 @@
 """Tests for app/transformer.py — OmniV01* typedef alignment."""
 
+import copy
 from typing import Any
 
 import pytest
@@ -370,6 +371,19 @@ def test_invalid_scope_dropped_silently():
 def test_scope_case_normalized():
     f = next(e for e in transform() if e["attributes"].get("omniV01Id") == "fold1")
     assert f["attributes"]["omniV01Scope"] == "ORGANIZATION"
+
+
+def test_restricted_scope_is_kept_on_documents_and_folders():
+    """Omni's API returns scope as lowercase `restricted` or `organization`.
+    A restricted (personal or narrowly shared) document or folder must keep
+    its scope, so it can be filtered on the Atlan side."""
+    snapshot = copy.deepcopy(SNAPSHOT)
+    snapshot["folders"][1]["scope"] = "restricted"
+    snapshot["documents"][0]["scope"] = "restricted"
+    out = OmniMetadataTransformer(connection_epoch_ms=EPOCH).transform(snapshot)
+    by_id = {e["attributes"].get("omniV01Id"): e for e in out}
+    assert by_id["fold2"]["attributes"]["omniV01Scope"] == "RESTRICTED"
+    assert by_id["doc1"]["attributes"]["omniV01Scope"] == "RESTRICTED"
 
 
 # ---------------------------------------------------------------------------
