@@ -1516,14 +1516,12 @@ def _mock_estate(n_models: int, n_forbidden: int) -> None:
 
 @respx.mock
 def test_partial_forbidden_estate_now_completes(monkeypatch):
-    """0.4.3: the 30% ratio-abort was removed. A partial-permission estate
-    (CCI's shape: 2,800 of 6,163 forbidden with the per-model-perms body)
-    now completes with the readable models rather than aborting the run.
-    The only abort check left is "every model forbidden"."""
-    from app.client import _FORBIDDEN_ABORT_MIN_MODELS
+    """A partial-permission estate (over a third of models forbidden with the
+    per-model-perms body) completes with the readable models rather than
+    aborting the run. The only abort check is "every model forbidden"."""
 
     client = _quiet_client(monkeypatch)
-    n = _FORBIDDEN_ABORT_MIN_MODELS + 10
+    n = 60
     _mock_estate(n, n_forbidden=n // 3 + 1)  # just over 30%
 
     snapshot = client.fetch_snapshot(max_concurrency=4)
@@ -1548,11 +1546,10 @@ def test_every_model_forbidden_aborts(monkeypatch):
 
 @respx.mock
 def test_forbidden_share_at_or_below_ratio_completes_and_lists_ids(monkeypatch):
-    from app.client import _FORBIDDEN_ABORT_MIN_MODELS
 
     client = _quiet_client(monkeypatch)
     warnings = _capture(monkeypatch, "warning")
-    n = _FORBIDDEN_ABORT_MIN_MODELS + 10
+    n = 60
     _mock_estate(n, n_forbidden=10)  # ~17%
 
     snapshot = client.fetch_snapshot(max_concurrency=4)

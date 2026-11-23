@@ -31,8 +31,8 @@ OMNI_MAX_PAGE_SIZE = 100
 # request budget re-trying a fixed set of 585 forbidden models three times
 # each. Rule: a 403 gets ONE re-check after a short pause (long enough for a
 # burst to drain); a second 403 is forbidden for that path. Whether the run
-# as a whole is really rate-limited (or holding a bad token) is judged on
-# the model pass, not per request: see `_FORBIDDEN_ABORT_RATIO`.
+# as a whole is refused is judged once, after the model pass: see the
+# every-model-forbidden check in `fetch_snapshot`.
 _FORBIDDEN_RECHECK_SECONDS = 5.0
 _FORBIDDEN_RECHECK_JITTER_SECONDS = 2.0
 _FORBIDDEN_BODY_SNIPPET_CHARS = 200
@@ -41,7 +41,7 @@ _FORBIDDEN_BODY_SNIPPET_CHARS = 200
 # saying the token does not have access to this specific resource — not a
 # burst. Those never clear on retry, so we skip the recheck. One measured
 # large-tenant run burned ~3.1h re-checking 2,800 confirmed per-model perms
-# denials at 30 req/min before the 30% rule aborted. Match is substring, not
+# denials at 30 req/min. Match is substring, not
 # exact-equals, so a minor message tweak doesn't suddenly re-add the recheck.
 _FORBIDDEN_PERMANENT_BODY_MARKERS = (
     "you do not have permission",
@@ -220,16 +220,6 @@ _STATS_CATEGORIES = (
     # for 7h20m) this is the parse-hot path.
     "yaml_parse_cache_hits",
 )
-
-# If more than this share of the models attempted in the model pass answered
-# 403 even after a re-check, the 403s are not per-model permissions: the run
-# is being rate-limited (Omni answers bursts with 403) or the token is bad.
-# Abort like `_MODEL_YAML_FAILURE_ABORT_THRESHOLD` does, rather than publish a
-# crawl missing a third of its models. Judged only once a minimum sample of
-# models has been attempted, so a small org with a few forbidden models is
-# not mistaken for a token problem.
-_FORBIDDEN_ABORT_RATIO = 0.30
-_FORBIDDEN_ABORT_MIN_MODELS = 50
 
 # If more than this fraction of model-YAML fetches fail, abort after the
 # model pass — before we spend three hours on a run whose topic side will
@@ -570,13 +560,12 @@ class ClientClass:
             #   - "You do not have permission" / other known-permanent markers
             #     -> skip the recheck, raise OmniForbiddenError immediately.
             #     That is per-model permissions, which no retry fixes. One run
-            #     burned ~3.1h re-checking 2,800 of these before the abort
-            #     rule fired.
+            #     burned ~3.1h re-checking 2,800 of these.
             #   - anything else (incl. "Invalid bearer token") -> one recheck
             #     after 5-7s, exactly as before, so a genuine burst still
             #     recovers.
-            # The RUN-level judgement (whole model pass is forbidden) is kept
-            # at `_FORBIDDEN_ABORT_MIN_MODELS`, see below.
+            # The run-level judgement (every model forbidden) is made once,
+            # after the model pass, in `fetch_snapshot`.
             if status == 403:
                 body = (response.text or "")[:_FORBIDDEN_BODY_SNIPPET_CHARS]
                 body_lower = body.lower()
@@ -1829,14 +1818,11 @@ class ClientClass:
             self._stats['topic_detail_probe_b_skipped'],
             self._stats['topic_unresolved_views']
         )
-        # Now that 403 "You do not have permission" skips the recheck and the
-        # per-model permissions path is understood (CCI has 2,800 of 6,163
-        # models the token legitimately cannot read), the 30% abort rule is
-        # relaxed: partial-permission crawls complete, and the only remaining
-        # safety net is "every model forbidden" — a small estate whose token
-        # can read NOTHING still must not complete with zero topics and
-        # report success. Atlan's 2026-10-18 feedback asked to remove the
-        # ratio outright; we keep the all-forbidden check as insurance.
+        # A token may legitimately be unable to read many models (per-model
+        # permissions), so there is no ratio limit on forbidden models: a
+        # partial-permission crawl completes. The one safety net is "every
+        # model forbidden" — a token that can read NOTHING must not complete
+        # with zero topics and report success.
         forbidden = self._failures.get("model_yaml_forbidden", 0)
         if total_models > 0 and forbidden == total_models:
             # When every 403 carried Omni's permission message a retry gets
