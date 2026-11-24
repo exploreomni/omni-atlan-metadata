@@ -23,6 +23,8 @@ from typing import Any
 
 from application_sdk.observability.logger_adaptor import get_logger
 
+from app.model_filter import is_workbook_without_content
+
 logger = get_logger(__name__)
 
 # Atlan-side enum value sets — defensive normalization for upstream Omni
@@ -263,10 +265,11 @@ class OmniMetadataTransformer:
             return False
         if row.get("modelKind") == "SCHEMA":
             return False
-        content_backed = set(document_model_ids or [])
-        if row.get("modelKind") == "WORKBOOK" and model_id not in content_backed:
-            if aggressive_workbook_filter or not row.get("name"):
-                return False
+        # The same rule the client used to skip this model's topics, so a model
+        # is never emitted without the topics the client chose not to fetch.
+        content_backed = {str(i) for i in document_model_ids or []}
+        if is_workbook_without_content(row, content_backed, aggressive_workbook_filter):
+            return False
         # Fails the enum guard? Not emittable.
         return OmniMetadataTransformer._normalize_enum(row.get("modelKind"), _MODEL_KINDS) is not None
 

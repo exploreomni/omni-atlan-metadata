@@ -15,6 +15,8 @@ import httpx
 import yaml
 from application_sdk.observability.logger_adaptor import get_logger
 
+from app.model_filter import is_workbook_without_content
+
 logger = get_logger(__name__)
 
 # Omni's documented API rate limit. Each request gates through a token bucket
@@ -1577,7 +1579,16 @@ class ClientClass:
         all presentations so the dashboard can be linked to the topics it uses.
         """
         identifier = doc.get("identifier")
+        # A document that yields no model id leaves the content set short just
+        # as a failed fetch does, so it counts toward the same degrade
+        # threshold. Neither case would change on a retry.
         if not identifier:
+            self._swallow(
+                "document_detail",
+                f"name={doc.get('name')!r}",
+                ValueError("listed document has no identifier"),
+                final=True,
+            )
             return {}
         try:
             detail = self.get_document(identifier)
@@ -1587,6 +1598,13 @@ class ClientClass:
 
         try:
             doc_model_id = detail.get("modelId")
+            if not doc_model_id:
+                self._swallow(
+                    "document_detail",
+                    f"identifier={identifier}",
+                    ValueError("document detail has no modelId"),
+                    final=True,
+                )
 
             tile_topics: list[dict[str, Any]] = []
             seen: set[tuple[str, str]] = set()
@@ -1630,21 +1648,10 @@ class ClientClass:
         Apps and saved workbooks both surface through `/v1/documents` (confirmed
         with the customer), so `document_model_ids` is the complete content
         set — a workbook model absent from it is an ephemeral session Omni
-        auto-creates when a user opens a workbook. On a large tenant these
-        outnumber real workbooks by roughly two orders of magnitude.
-
-        `aggressive` is the config-flag escape hatch. When True (default),
-        catches every content-less workbook, named or not. When False, only
-        UNNAMED ones — the pre-fix v0.3.0 behaviour, kept for the rare tenant
-        whose named workbooks legitimately aren't in the document set.
+        auto-creates when a user opens a workbook. The rule itself lives in
+        `app.model_filter`, shared with the transformer's emit gate.
         """
-        if str(model.get("modelKind") or "").upper() != "WORKBOOK":
-            return False
-        if str(model.get("id") or "") in document_model_ids:
-            return False
-        if not aggressive and model.get("name"):
-            return False
-        return True
+        return is_workbook_without_content(model, document_model_ids, aggressive)
 
     def fetch_snapshot(
         self,
@@ -1729,7 +1736,8 @@ class ClientClass:
             for future in as_completed(doc_futures):
                 doc = doc_futures[future]
                 detail = future.result()
-                model_id = detail.get("modelId")
+                # As a string, the form the workbook filter compares ids in.
+                model_id = str(detail.get("modelId") or "")
                 if model_id and model_id not in _seen_model_ids:
                     _seen_model_ids.add(model_id)
                     document_model_ids.append(model_id)

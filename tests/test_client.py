@@ -384,6 +384,74 @@ def test_fetch_snapshot_resolves_document_model_ids_concurrently():
     assert sorted(snapshot["document_model_ids"]) == ["mod1", "mod2"]
 
 
+def _mock_document_pass(details: dict[str, httpx.Response], records: list[dict]) -> None:
+    """Mock an org with no connections or models and the given documents."""
+    empty = {"records": [], "pageInfo": {"hasNextPage": False}}
+    respx.get("https://test.omniapp.co/api/v1/connections").mock(
+        return_value=httpx.Response(200, json={"connections": []})
+    )
+    respx.get("https://test.omniapp.co/api/v1/models").mock(
+        return_value=httpx.Response(200, json=empty)
+    )
+    respx.get("https://test.omniapp.co/api/v1/folders").mock(
+        return_value=httpx.Response(200, json=empty)
+    )
+    respx.get("https://test.omniapp.co/api/v1/documents").mock(
+        return_value=httpx.Response(
+            200, json={"records": records, "pageInfo": {"hasNextPage": False}}
+        )
+    )
+    for identifier, response in details.items():
+        respx.get(f"https://test.omniapp.co/api/v1/documents/{identifier}").mock(
+            return_value=response
+        )
+
+
+@respx.mock
+def test_document_detail_without_model_id_counts_toward_the_degrade_threshold():
+    """A 200 with no modelId leaves the content set as short as a failed fetch
+    does, so it must count: otherwise the aggressive filter drops real
+    workbooks and the threshold never notices."""
+    _mock_document_pass(
+        {
+            "doc1": httpx.Response(200, json={"queryPresentations": []}),
+            "doc2": httpx.Response(200, json={"modelId": "mod2"}),
+        },
+        [{"identifier": "doc1"}, {"identifier": "doc2"}],
+    )
+    client = make_client()
+    snapshot = client.fetch_snapshot()
+
+    assert client._failures["document_detail"] == 1
+    assert snapshot["crawl_only_content_backed_workbooks"] is False
+
+
+@respx.mock
+def test_document_without_identifier_counts_toward_the_degrade_threshold():
+    """A listed document with no identifier cannot be fetched; it is a missing
+    entry in the content set, not something to skip silently."""
+    _mock_document_pass(
+        {"doc2": httpx.Response(200, json={"modelId": "mod2"})},
+        [{"name": "no identifier"}, {"identifier": "doc2"}],
+    )
+    client = make_client()
+    snapshot = client.fetch_snapshot()
+
+    assert client._failures["document_detail"] == 1
+    assert snapshot["crawl_only_content_backed_workbooks"] is False
+
+
+def test_workbook_filter_matches_kind_and_id_however_they_arrive():
+    """The client skips topics for exactly the workbooks the transformer
+    leaves out, whatever the case of modelKind or the type of the id."""
+    from app.model_filter import is_workbook_without_content
+
+    lower = {"id": "wb1", "modelKind": "workbook", "name": "Named"}
+    assert is_workbook_without_content(lower, set(), aggressive=True)
+    assert ClientClass._is_workbook_without_content(lower, set(), aggressive=True)
+    assert not is_workbook_without_content({"id": 7, "modelKind": "WORKBOOK"}, {"7"}, aggressive=True)
+
+
 @respx.mock
 def test_fetch_snapshot_document_detail_failure_skips_but_continues():
     """A failed document detail call does not abort the rest of the batch."""

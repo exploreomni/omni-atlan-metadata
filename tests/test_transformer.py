@@ -873,6 +873,19 @@ def test_models_with_schema_base_treated_as_root():
     assert order == ["shared1"]  # schema1 is filtered, shared1 emits
 
 
+def test_lower_case_workbook_kind_is_filtered_like_upper_case():
+    """The client skips topics for a content-less workbook whatever the case of
+    modelKind. The transformer must leave the same model out; emitting it
+    gives a model whose topics were never fetched."""
+    snap = _topo_snapshot([
+        {"id": "shared1", "modelKind": "SHARED"},
+        {"id": "wb1", "modelKind": "workbook", "name": "Named"},
+    ])
+    snap["document_model_ids"] = []
+    out = OmniMetadataTransformer(connection_epoch_ms=EPOCH).transform(snap)
+    assert _emitted_order(out) == ["shared1"]
+
+
 def test_models_topo_sort_cycle_falls_back_without_dropping():
     """A cycle in Omni's data (shouldn't happen but could) must not lose
     models — fall back to input order with a WARN rather than return a
