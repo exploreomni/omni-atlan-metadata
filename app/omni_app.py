@@ -66,12 +66,18 @@ logger = get_logger(__name__)
 # below the workflow's 24h ceiling on the extract step, leaving time for the
 # upload after the crawl. The first retry waits a minute, so a burst of Omni
 # rate limiting that failed an attempt has eased before the next starts.
+#
+# The backoff cap must be at least the first wait. Temporal refuses to schedule
+# an activity whose retry policy caps below its initial interval, and the
+# workflow then retries that refusal forever without starting the crawl. The
+# SDK's default cap is 30 seconds, so the crawl sets its own.
 CRAWL_TIMEOUT_SECONDS = 8 * 60 * 60
 CRAWL_TOTAL_SECONDS = 22 * 60 * 60
 CRAWL_HEARTBEAT_TIMEOUT_SECONDS = 5 * 60
 CRAWL_AUTO_HEARTBEAT_SECONDS = 30
 CRAWL_MAX_ATTEMPTS = 3
 CRAWL_RETRY_INITIAL_INTERVAL_SECONDS = 60
+CRAWL_RETRY_MAX_INTERVAL_SECONDS = 5 * 60
 
 
 def connection_epoch_ms(connection_qualified_name: str) -> str:
@@ -228,6 +234,7 @@ class OmniApp(App):
         auto_heartbeat_seconds=CRAWL_AUTO_HEARTBEAT_SECONDS,
         retry_max_attempts=CRAWL_MAX_ATTEMPTS,
         retry_initial_interval_seconds=CRAWL_RETRY_INITIAL_INTERVAL_SECONDS,
+        retry_max_interval_seconds=CRAWL_RETRY_MAX_INTERVAL_SECONDS,
     )
     async def extract_and_transform(
         self, input: ExtractTransformInput

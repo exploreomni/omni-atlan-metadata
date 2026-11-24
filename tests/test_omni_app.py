@@ -469,3 +469,17 @@ async def test_a_resumed_attempt_keeps_the_checkpoint_until_it_saves_its_own(mon
     previous = CrawlCheckpoint(chunks=3, models_done=40)
     _, _, _, task_ctx = await _run_checkpointed_task(monkeypatch, previous)
     assert task_ctx.beats[0] == (previous,)
+
+
+def test_crawl_retry_backoff_is_a_valid_temporal_policy():
+    """Temporal refuses to schedule an activity whose retry policy caps the
+    interval below the first one, and the workflow then loops on that refusal
+    without ever starting the crawl. The SDK caps at 30s by default, so a
+    longer first retry needs a cap of its own."""
+    from application_sdk.app.task import get_task_metadata
+
+    from app.omni_app import OmniApp
+
+    meta = get_task_metadata(OmniApp.extract_and_transform)
+    assert meta is not None
+    assert meta.retry_max_interval_seconds >= meta.retry_initial_interval_seconds
