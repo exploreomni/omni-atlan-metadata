@@ -213,6 +213,9 @@ _STATS_CATEGORIES = (
     "topic_detail_404_keys_cached",
     "topic_detail_probe_b_skipped",
     "topic_unresolved_views",
+    # distinct view names withheld because two .view files with different
+    # bodies claimed them (see `_views_from_payload`)
+    "ambiguous_view_names",
     # yaml.safe_load calls skipped because an identical byte-for-byte file
     # was already parsed this run. On a tenant where every workbook carries
     # byte-identical copies of its shared model's .topic / .view files
@@ -303,6 +306,8 @@ class ClientClass:
         self._stats: dict[str, int] = {k: 0 for k in _STATS_CATEGORIES}
         # (owner, topic, unresolved view names) already warned about this run.
         self._unresolved_views_logged: set[tuple[Any, ...]] = set()
+        # View names already reported as ambiguous this run.
+        self._ambiguous_views_logged: set[str] = set()
         # Model ids whose YAML the token cannot read (confirmed 403).
         self._forbidden_model_ids: list[str] = []
         # (modelKind, connectionId) of each forbidden model, for the end-of-pass
@@ -843,7 +848,11 @@ class ClientClass:
         # The combined-mode payload already contains this model's `.view` files
         # alongside its `.topic` files, so every field the transformer consumes
         # can be derived locally instead of costing one HTTP call per topic.
-        views = self._views_from_payload(files, parse=self._parse_yaml_cached)
+        ambiguous_views: dict[str, set[str]] = {}
+        views = self._views_from_payload(
+            files, parse=self._parse_yaml_cached, ambiguous=ambiguous_views
+        )
+        self._note_ambiguous_views(ambiguous_views, model_id)
         # Aliases ride in the same payload, so resolve them locally rather than
         # falling back to the topic API for every aliased join.
         view_aliases = self._view_aliases_from_payload(files, parse=self._parse_yaml_cached)
@@ -1134,6 +1143,7 @@ class ClientClass:
     def _views_from_payload(
         files: dict[str, Any],
         parse: Any = None,
+        ambiguous: dict[str, set[str]] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Parse the `.view` files carried in a combined-mode YAML payload.
 
@@ -1165,17 +1175,39 @@ class ClientClass:
         required topic parameter, so it fired on effectively every topic. One
         measured crawl fell back for 20,692 of 20,693 topics.
 
-        Registration is additive — an org that references views bare is
-        unaffected.
+        A shorter form can be claimed by more than one file: the schema-only
+        `analytics__orders` by both `PROD.ANALYTICS/orders.view` and
+        `DEV.ANALYTICS/orders.view`, or the bare stem `orders` by any two
+        directories. When the claimants' bodies differ, the form is withheld
+        rather than given to whichever file came first. A topic that references
+        it then falls through to the topic API, which is slower but resolves
+        the right view; the first-come answer would have put the wrong
+        catalog and schema on the topic and its lineage. The fully qualified
+        forms stay unique and keep resolving locally. Identical bodies resolve
+        to the same fields either way, so they are not withheld.
+
+        `ambiguous`, when given, receives each withheld form and the files that
+        claimed it.
         """
         views: dict[str, dict[str, Any]] = {}
+        claimed_by: dict[str, str] = {}
+        withheld: dict[str, set[str]] = {} if ambiguous is None else ambiguous
 
-        def _register(key: Any, parsed: dict[str, Any]) -> None:
+        def _register(key: Any, parsed: dict[str, Any], file_name: str) -> None:
             if not key:
                 return
             text = str(key)
-            views.setdefault(text, parsed)
-            views.setdefault(text.lower(), parsed)
+            for form in {text, text.lower()}:
+                if form in withheld:
+                    withheld[form].add(file_name)
+                    continue
+                existing = views.get(form)
+                if existing is None:
+                    views[form] = parsed
+                    claimed_by[form] = file_name
+                elif existing is not parsed and existing != parsed:
+                    withheld[form] = {claimed_by.pop(form), file_name}
+                    del views[form]
 
         for file_name, file_content in files.items():
             if not file_name.endswith(".view"):
@@ -1210,11 +1242,11 @@ class ClientClass:
                 # the trailing segment alone, for orgs that namespace by schema only
                 prefixes.add(directory.rsplit(".", 1)[-1])
 
-            _register(parsed.get("name"), parsed)
+            _register(parsed.get("name"), parsed, file_name)
             for st in stems:
-                _register(st, parsed)
+                _register(st, parsed, file_name)
                 for pref in prefixes:
-                    _register(f"{pref}__{st}", parsed)
+                    _register(f"{pref}__{st}", parsed, file_name)
         return views
 
     @staticmethod
@@ -1370,6 +1402,27 @@ class ClientClass:
             "measureNames": [],
             "viewSources": view_sources,
         }
+
+    def _note_ambiguous_views(
+        self, ambiguous: Mapping[str, set[str]], model_id: Any
+    ) -> None:
+        """Count and WARN about view names withheld as ambiguous, once per name
+        per run. Inheriting workbooks carry the same files, so a per-model count
+        would multiply one collision by the number of workbooks."""
+        if not ambiguous:
+            return
+        with self._topic_detail_cache_lock:
+            new = sorted(set(ambiguous) - self._ambiguous_views_logged)
+            self._ambiguous_views_logged.update(new)
+            self._stats["ambiguous_view_names"] += len(new)
+        for name in new:
+            logger.warning(
+                "view name %r is claimed by different .view files %s (model %s); "
+                "topics that reference it fall back to the topic API.",
+                name,
+                sorted(ambiguous[name]),
+                model_id,
+            )
 
     def _warn_unresolved(
         self,
@@ -1626,6 +1679,7 @@ class ClientClass:
         self._shared_yaml_locks = {}
         self._prefetched_yaml = {}
         self._unresolved_views_logged = set()
+        self._ambiguous_views_logged = set()
         self._forbidden_model_ids = []
         self._forbidden_model_scopes = []
         self._forbidden_permanent = 0
@@ -1771,6 +1825,7 @@ class ClientClass:
                         "fetch_snapshot progress: models %s/%s, topics_so_far=%s, "
                         "topic_detail_cached=%s, topic_detail_404_keys_cached=%s, "
                         "topic_detail_probe_b_skipped=%s, topic_unresolved_views=%s, "
+                        "ambiguous_view_names=%s, "
                         "failures=(model_yaml=%s, model_yaml_forbidden=%s, "
                         "topic_detail=%s, document_detail=%s)",
                         done_models,
@@ -1780,6 +1835,7 @@ class ClientClass:
                         self._stats['topic_detail_404_keys_cached'],
                         self._stats['topic_detail_probe_b_skipped'],
                         self._stats['topic_unresolved_views'],
+                        self._stats['ambiguous_view_names'],
                         self._failures['model_yaml'],
                         self._failures['model_yaml_forbidden'],
                         self._failures['topic_detail'],
@@ -1806,7 +1862,8 @@ class ClientClass:
             "fetch_snapshot failures: model_yaml=%s/%s "
             "model_yaml_forbidden=%s override_probe=%s topic_detail=%s "
             "document_detail=%s/%s stats: topic_detail_404_keys_cached=%s "
-            "topic_detail_probe_b_skipped=%s topic_unresolved_views=%s",
+            "topic_detail_probe_b_skipped=%s topic_unresolved_views=%s "
+            "ambiguous_view_names=%s",
             self._failures['model_yaml'],
             total_models,
             self._failures['model_yaml_forbidden'],
@@ -1816,7 +1873,8 @@ class ClientClass:
             len(documents),
             self._stats['topic_detail_404_keys_cached'],
             self._stats['topic_detail_probe_b_skipped'],
-            self._stats['topic_unresolved_views']
+            self._stats['topic_unresolved_views'],
+            self._stats['ambiguous_view_names']
         )
         # A token may legitimately be unable to read many models (per-model
         # permissions), so there is no ratio limit on forbidden models: a

@@ -1069,6 +1069,69 @@ def test_schema_namespaced_topic_derives_without_api():
     assert len(detail["viewSources"]) == 2
 
 
+def test_same_short_name_in_two_catalogs_does_not_resolve_to_either():
+    """Two views that share a short name must not resolve silently to whichever
+    file came first. The schema-only form `analytics__orders` is claimed by
+    both catalogs, so it is withheld and the topic falls through to the API;
+    each fully qualified form still resolves to its own view."""
+    files = {
+        "PROD.ANALYTICS/orders.view":
+            "schema: ANALYTICS\ntable_name: ORDERS\ncatalog: PROD\n",
+        "DEV.ANALYTICS/orders.view":
+            "schema: ANALYTICS\ntable_name: ORDERS\ncatalog: DEV\n",
+    }
+    ambiguous: dict[str, set[str]] = {}
+    views = ClientClass._views_from_payload(files, ambiguous=ambiguous)
+
+    assert "analytics__orders" not in views
+    assert "orders" not in views
+    assert views["prod_analytics__orders"]["catalog"] == "PROD"
+    assert views["dev_analytics__orders"]["catalog"] == "DEV"
+    assert ambiguous["analytics__orders"] == set(files)
+    assert ambiguous["orders"] == set(files)
+
+
+def test_identical_view_bodies_under_one_name_are_not_ambiguous():
+    """Byte-identical copies resolve to the same fields whichever wins, so they
+    are not a collision."""
+    files = {
+        "PROD.ANALYTICS/orders.view": _VIEW_BODY,
+        "DEV.ANALYTICS/orders.view": _VIEW_BODY,
+    }
+    ambiguous: dict[str, set[str]] = {}
+    views = ClientClass._views_from_payload(files, ambiguous=ambiguous)
+    assert "analytics__orders" in views
+    assert ambiguous == {}
+
+
+def test_ambiguous_view_name_falls_through_to_the_api():
+    """A topic whose base_view is an ambiguous short name is not derived
+    locally from the wrong catalog."""
+    client = make_client()
+    files = {
+        "PROD.ANALYTICS/orders.view":
+            "schema: ANALYTICS\ntable_name: ORDERS\ncatalog: PROD\n",
+        "DEV.ANALYTICS/orders.view":
+            "schema: ANALYTICS\ntable_name: ORDERS\ncatalog: DEV\n",
+    }
+    views = client._views_from_payload(files)
+    assert client._topic_detail_from_views(
+        {"base_view": "analytics__orders"}, "analytics__orders", views, {}
+    ) is None
+
+
+def test_ambiguous_view_names_are_counted_once_per_run():
+    """The run reports how many view names it withheld, counting each name
+    once however many inheriting models carry the same files."""
+    client = make_client()
+    ambiguous = {"analytics__orders": {"PROD.ANALYTICS/orders.view",
+                                       "DEV.ANALYTICS/orders.view"}}
+    client._note_ambiguous_views(ambiguous, "model-1")
+    client._note_ambiguous_views(ambiguous, "model-2")
+    client._note_ambiguous_views({}, "model-3")
+    assert client._stats["ambiguous_view_names"] == 1
+
+
 def test_genuinely_absent_view_still_gives_up():
     """The fix must not paper over a view that really is missing."""
     client = make_client()
