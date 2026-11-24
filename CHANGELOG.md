@@ -66,6 +66,27 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the `RESTRICTED` value on the tenant's `OmniV01Scope` enum (atlanhq/models);
   seed it before deploying this version.
 
+- **A view name claimed by two different `.view` files no longer resolves
+  to the first one.** `PROD.ANALYTICS/orders.view` and
+  `DEV.ANALYTICS/orders.view` both answer to `analytics__orders`, and a
+  topic using that name took whichever file was read first, so its catalog,
+  schema and warehouse lineage could point at the wrong table. Such a name
+  is now withheld and the topic is resolved through the topic API. Fully
+  qualified names still resolve locally. Each withheld name is logged and
+  counted as `ambiguous_view_names`.
+
+- **Every document that yields no model counts toward the workbook-filter
+  safety threshold.** A listed document with no identifier, or a document
+  whose detail has no `modelId`, was skipped without being counted. The list
+  of models in use came up short, the 2% threshold never tripped, and named
+  workbooks could be filtered out while the run reported success.
+
+- **The client and the transformer apply one workbook filter.** They had
+  separate copies that differed: the transformer compared `modelKind`
+  case-sensitively and ids by raw value. A workbook reported as `workbook`
+  had its topics skipped by the client but was still emitted, with no
+  topics. Both now call `app.model_filter.is_workbook_without_content`.
+
 - **`verify_ssl` is parsed as a flag.** A blank value keeps TLS
   verification on, and the string `false` turns it off. Before, a blank
   value turned it off and `"false"` left it on.
