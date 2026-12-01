@@ -1012,7 +1012,7 @@ wheels = [
 
 [[package]]
 name = "omni-connector-app"
-version = "0.4.6"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "atlan-application-sdk", extra = ["tests", "workflows"] },

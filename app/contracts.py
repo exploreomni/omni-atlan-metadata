@@ -171,3 +171,15 @@ class ExtractTransformOutput(Output):
         default_factory=dict
     )
     forbidden_models_total: int = 0
+
+
+class DeleteCheckpointInput(Input):
+    """Input for ``delete_checkpoint``."""
+
+    prefix: str = ""
+
+
+class DeleteCheckpointOutput(Output):
+    """Output of ``delete_checkpoint``."""
+
+    deleted: int = 0

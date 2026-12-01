@@ -33,6 +33,7 @@ from application_sdk.errors import (
     InvalidInputError,
 )
 from application_sdk.observability.logger_adaptor import get_logger
+from application_sdk.storage import delete_prefix
 
 from app.checkpoint import (
     FLUSH_INTERVAL_SECONDS,
@@ -40,8 +41,15 @@ from app.checkpoint import (
     ModelCheckpointer,
     load_finished_models,
 )
-from app.client import ClientClass, OmniApiError, OmniForbiddenError
+from app.client import (
+    TRANSIENT_FAILURE_RATE,
+    ClientClass,
+    OmniApiError,
+    OmniForbiddenError,
+)
 from app.contracts import (
+    DeleteCheckpointInput,
+    DeleteCheckpointOutput,
     ExtractTransformInput,
     ExtractTransformOutput,
     OmniRunInput,
@@ -78,6 +86,28 @@ CRAWL_AUTO_HEARTBEAT_SECONDS = 30
 CRAWL_MAX_ATTEMPTS = 3
 CRAWL_RETRY_INITIAL_INTERVAL_SECONDS = 60
 CRAWL_RETRY_MAX_INTERVAL_SECONDS = 5 * 60
+
+
+def current_attempt() -> int:
+    """This task attempt's number, 1-based; 1 outside a running task."""
+    try:
+        from temporalio import activity
+
+        return activity.info().attempt
+    except Exception:
+        return 1
+
+
+def transient_failure_rate(attempt: int) -> float:
+    """What share of transient fetch failures this attempt tolerates.
+
+    Publish deletes what a run does not return, so a failed attempt is cheaper
+    than a thin crawl. Every attempt but the last tolerates none: the retry
+    resumes from the checkpoint and fetches only what failed. The last one
+    tolerates a small share, so a single Omni endpoint that errors every time
+    cannot block every run for good.
+    """
+    return TRANSIENT_FAILURE_RATE if attempt >= CRAWL_MAX_ATTEMPTS else 0.0
 
 
 def connection_epoch_ms(connection_qualified_name: str) -> str:
@@ -222,6 +252,9 @@ def _as_task_error(exc: OmniApiError) -> Exception:
     return InternalError(message=message, retryable=False, cause=exc)
 
 
+CHECKPOINT_DIR = "crawl-checkpoint"
+
+
 class OmniApp(App):
     """Crawls Omni connections, models, topics, folders and documents."""
 
@@ -288,6 +321,7 @@ class OmniApp(App):
                 abort=abort,
                 resume=finished,
                 on_model_done=checkpointer.record if checkpointer is not None else None,
+                max_transient_failure_rate=transient_failure_rate(current_attempt()),
             )
         except asyncio.CancelledError:
             abort.set()
@@ -350,11 +384,29 @@ class OmniApp(App):
             forbidden_models_total=len(forbidden),
         )
 
+    @task(timeout_seconds=300, retry_max_attempts=2)
+    async def delete_checkpoint(
+        self, input: DeleteCheckpointInput
+    ) -> DeleteCheckpointOutput:
+        """Remove a finished run's crawl checkpoint. RETAINED files are never
+        cleaned up by the platform. Best effort: a failure here must not fail a
+        run whose assets are already delivered."""
+        # An empty or unrelated prefix would delete more than this run's chunks.
+        if not input.prefix or not input.prefix.rstrip("/").endswith(CHECKPOINT_DIR):
+            return DeleteCheckpointOutput()
+        try:
+            return DeleteCheckpointOutput(deleted=await delete_prefix(input.prefix))
+        except Exception:
+            logger.warning("Could not delete the crawl checkpoint.", exc_info=True)
+            return DeleteCheckpointOutput()
+
     async def run(self, input: OmniRunInput) -> OmniRunOutput:  # type: ignore[override]
         connection_qn = input.connection.attributes.qualified_name
         epoch = connection_epoch_ms(connection_qn)
         cred_ref, inline_creds = route_credentials(input)
         source_map = parse_source_connection_map(input.atlan_source_connection_map)
+        run_prefix = f"artifacts/apps/{self.name}/workflows/{input.workflow_id}/{self.run_id}"
+        checkpoint_prefix = f"{run_prefix}/{CHECKPOINT_DIR}"
 
         result = await self.extract_and_transform(
             ExtractTransformInput(
@@ -367,10 +419,7 @@ class OmniApp(App):
                 max_concurrency=input.max_concurrency,
                 crawl_only_content_backed_workbooks=input.crawl_only_content_backed_workbooks,
                 atlan_source_connection_map=source_map,
-                checkpoint_prefix=(
-                    f"artifacts/apps/{self.name}/workflows/{input.workflow_id}/"
-                    f"{self.run_id}/crawl-checkpoint"
-                ),
+                checkpoint_prefix=checkpoint_prefix,
             )
         )
 
@@ -386,13 +435,16 @@ class OmniApp(App):
                     for f in result.files
                     if f.file is not None and f.record_count
                 ],
-                prefix=(
-                    f"artifacts/apps/{self.name}/workflows/{input.workflow_id}/"
-                    f"{self.run_id}/transformed"
-                ),
+                prefix=f"{run_prefix}/transformed",
                 tier=StorageTier.RETAINED,
             )
         )
+
+        # The files are delivered, so the resume points are no longer needed.
+        try:
+            await self.delete_checkpoint(DeleteCheckpointInput(prefix=checkpoint_prefix))
+        except Exception:
+            logger.warning("Crawl checkpoint cleanup failed.", exc_info=True)
 
         return OmniRunOutput(
             transformed_data_prefix=delivered.prefix,

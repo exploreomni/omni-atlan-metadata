@@ -483,3 +483,36 @@ def test_crawl_retry_backoff_is_a_valid_temporal_policy():
     meta = get_task_metadata(OmniApp.extract_and_transform)
     assert meta is not None
     assert meta.retry_max_interval_seconds >= meta.retry_initial_interval_seconds
+
+
+# --- checkpoint cleanup -----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_finished_runs_checkpoint_is_deleted():
+    from app.contracts import DeleteCheckpointInput
+
+    with patch("app.omni_app.delete_prefix", AsyncMock(return_value=4)) as delete:
+        out = await OmniApp().delete_checkpoint(DeleteCheckpointInput(prefix=PREFIX))
+    delete.assert_awaited_once_with(PREFIX)
+    assert out.deleted == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", "artifacts/apps/omni-app", "artifacts/apps/omni-app/workflows/wf-1/run-1/transformed"])
+async def test_cleanup_never_deletes_outside_the_checkpoint_prefix(prefix):
+    from app.contracts import DeleteCheckpointInput
+
+    with patch("app.omni_app.delete_prefix", AsyncMock()) as delete:
+        out = await OmniApp().delete_checkpoint(DeleteCheckpointInput(prefix=prefix))
+    delete.assert_not_awaited()
+    assert out.deleted == 0
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cleanup_does_not_fail_the_run():
+    from app.contracts import DeleteCheckpointInput
+
+    with patch("app.omni_app.delete_prefix", AsyncMock(side_effect=OSError("store down"))):
+        out = await OmniApp().delete_checkpoint(DeleteCheckpointInput(prefix=PREFIX))
+    assert out.deleted == 0

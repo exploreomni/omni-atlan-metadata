@@ -86,6 +86,8 @@ def _mock_org(
 
 def _crawl(client, **kwargs):
     reports: list[dict] = []
+    # These tests inject failures on purpose to see what a resume does with them.
+    kwargs.setdefault("max_transient_failure_rate", 1.0)
     snapshot = client.fetch_snapshot(
         max_concurrency=2,
         crawl_only_content_backed_workbooks=False,

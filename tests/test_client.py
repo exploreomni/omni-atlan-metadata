@@ -347,7 +347,7 @@ def test_fetch_snapshot_yaml_failure_skips_model_but_continues():
             return_value=httpx.Response(404)
         )
 
-    snapshot = make_client().fetch_snapshot()
+    snapshot = make_client().fetch_snapshot(max_transient_failure_rate=1.0)
     assert len(snapshot["topics"]) == 5
     assert {t["modelId"] for t in snapshot["topics"]} == {"mod2", "mod3", "mod4", "mod5", "mod6"}
 
@@ -480,7 +480,7 @@ def test_fetch_snapshot_document_detail_failure_skips_but_continues():
         return_value=httpx.Response(200, json={"modelId": "mod2"})
     )
 
-    snapshot = make_client().fetch_snapshot()
+    snapshot = make_client().fetch_snapshot(max_transient_failure_rate=1.0)
     assert snapshot["document_model_ids"] == ["mod2"]
 
 
@@ -671,7 +671,7 @@ def test_fetch_snapshot_topic_detail_failure_falls_back_to_yaml():
         return_value=httpx.Response(500, text="Server Error")
     )
 
-    snapshot = make_client().fetch_snapshot()
+    snapshot = make_client().fetch_snapshot(max_transient_failure_rate=1.0)
     assert len(snapshot["topics"]) == 1
     topic = snapshot["topics"][0]
     assert topic["name"] == "orders"
@@ -818,7 +818,7 @@ def test_workbook_extension_fetch_failure_collapses_to_shared_owner():
         return_value=httpx.Response(404)
     )
 
-    snapshot = make_client().fetch_snapshot(crawl_only_content_backed_workbooks=False)
+    snapshot = make_client().fetch_snapshot(max_transient_failure_rate=1.0, crawl_only_content_backed_workbooks=False)
     topics_by_model = {t["modelId"]: t for t in snapshot["topics"]}
     # Both topic rows collapse to the SHARED ancestor's model id.
     assert topics_by_model["wb1"]["owningModelId"] == "shared1"

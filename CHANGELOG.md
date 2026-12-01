@@ -4,7 +4,7 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-01
 
 ### Changed
 
@@ -23,7 +23,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Local debug output, the playground page and the v2 end-to-end script
   are removed.** `main.py` runs the v3 combined dev server, and
   `scripts/local_crawl.py` still runs a crawl without the platform.
-- **Runtime base image is `app-runtime-base:3`, pinned by digest.**
+- **Runtime base image is `app-runtime-base:3`**, the floating tag, so base
+  CVE fixes ship with each rebuild. Rebuild and scan the image at each release.
+- **The crawl checkpoint is deleted after a successful run.** RETAINED files
+  are not cleaned up by the platform.
 - **The lockfile resolves against public PyPI**, and vulnerable
   transitive dependencies are upgraded: anyio 4.16.0, cryptography 50.0.2,
   python-multipart 0.0.33, starlette 1.10.0, urllib3 2.8.0. This clears
@@ -32,6 +35,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **A crawl with transient fetch failures fails instead of publishing a
+  thin result.** Publish deletes what a run does not return, so a swallowed
+  5xx, timeout or burst 403 would delete the asset behind it on the next run.
+  Failures a retry cannot fix (404, permission 403, unparseable payload) stay
+  tolerated. Every attempt but the last fails on any transient failure and the
+  retry resumes from the checkpoint; the last tolerates up to 2% per category.
+  Seen on a real org: one flaky fetch dropped a topic-to-dashboard edge from
+  one of two otherwise identical crawls.
 - **A failed crawl resumes instead of starting over.** Finished models
   are checkpointed to object storage every 2 minutes. A retried attempt
   skips them and re-fetches only what is left, or what failed. The crawl

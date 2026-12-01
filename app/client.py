@@ -236,6 +236,14 @@ _MODEL_YAML_FAILURE_ABORT_THRESHOLD = 0.20
 # degraded for the run. Below it, the odd transient failure is tolerated.
 _DOCUMENT_DETAIL_DEGRADE_THRESHOLD = 0.02
 
+# Publish deletes what a run does not return, so a fetch that failed for a
+# reason that may clear (a 5xx, a timeout, a burst 403) and was swallowed
+# becomes a deleted asset on the next run. Failures that will repeat (a 404, a
+# permanent 403, an unparseable payload) are tolerated: re-fetching cannot
+# change them. These categories are judged against `max_transient_failure_rate`.
+TRANSIENT_FAILURE_RATE = 0.02
+_TRANSIENT_CATEGORIES = ("model_yaml", "override_probe", "topic_detail", "document_detail")
+
 
 def _resolve_view(
     views: dict[str, Any], aliases: dict[str, str], name: str | None
@@ -279,6 +287,7 @@ class ClientClass:
         self._abort: threading.Event | None = None
         # Per-run failure tallies. Reset at fetch_snapshot start.
         self._failures: dict[str, int] = {k: 0 for k in _FAILURE_CATEGORIES}
+        self._transient: dict[str, int] = {k: 0 for k in _TRANSIENT_CATEGORIES}
         # Topic detail is a property of the OWNING model, not of each workbook
         # that inherits it, so it is fetched once per (owning model, topic) and
         # reused. Without this, every workbook re-fetches the same shared topic:
@@ -389,7 +398,26 @@ class ClientClass:
         )
         if not repeats:
             self._mark_model_incomplete()
+            if category in self._transient:
+                self._transient[category] += 1
         logger.warning("omni fetch failure (%s) %s: %r", category, context, exc)
+
+    def _check_transient_failures(
+        self, max_rate: float, totals: Mapping[str, int]
+    ) -> None:
+        """Fail the crawl when too many fetches failed for a reason a retry
+        could fix. The caller's retry resumes from the checkpoint, so only the
+        incomplete models are fetched again."""
+        for category, total in totals.items():
+            failed = self._transient.get(category, 0)
+            if failed and failed / max(total, 1) > max_rate:
+                raise OmniApiError(
+                    f"{category} fetch failed transiently for {failed}/{total} "
+                    f"({failed / max(total, 1):.1%} > {max_rate:.1%}). Failing the "
+                    f"attempt rather than publishing a crawl that would delete "
+                    f"the assets behind them.",
+                    retryable=True,
+                )
 
     def _tally_for_model(self, category: str) -> None:
         counts = getattr(self._model_tally, "failures", None)
@@ -1663,8 +1691,13 @@ class ClientClass:
         abort: threading.Event | None = None,
         resume: Mapping[str, Mapping[str, Any]] | None = None,
         on_model_done: Callable[[dict[str, Any]], None] | None = None,
+        max_transient_failure_rate: float = TRANSIENT_FAILURE_RATE,
     ) -> dict[str, Any]:
         """Crawl the org into a snapshot for the transformer.
+
+        Fails the crawl (retryable) when more than `max_transient_failure_rate`
+        of the fetches in a category failed for a reason a retry could fix; see
+        `_check_transient_failures`. Pass 0 to tolerate none.
 
         `on_model_done` receives each model's report as it finishes, for the
         caller to checkpoint. `resume` takes those reports back from an earlier
@@ -1679,6 +1712,7 @@ class ClientClass:
         self._abort = abort
         # Reset per-run failure counters.
         self._failures = {k: 0 for k in _FAILURE_CATEGORIES}
+        self._transient = {k: 0 for k in _TRANSIENT_CATEGORIES}
         self._stats = {k: 0 for k in _STATS_CATEGORIES}
         self._topic_detail_cache = {}
         self._topic_detail_not_found = set()
@@ -1747,6 +1781,10 @@ class ClientClass:
                     logger.info(
                         "fetch_snapshot progress: docs %s/%s", done_docs, total_docs
                     )
+
+        self._check_transient_failures(
+            max_transient_failure_rate, {"document_detail": len(documents)}
+        )
 
         # Drop content-less workbook models before the YAML fan-out. Every
         # model still lands in `models` (so `model_to_connection` and the
@@ -1866,6 +1904,15 @@ class ClientClass:
                     f"transform to avoid publishing a partial crawl.",
                     retryable=True,
                 )
+        topic_fetches = len(topics) + self._transient["topic_detail"]
+        self._check_transient_failures(
+            max_transient_failure_rate,
+            {
+                "model_yaml": total_models,
+                "override_probe": total_models,
+                "topic_detail": topic_fetches,
+            },
+        )
         logger.info(
             "fetch_snapshot failures: model_yaml=%s/%s "
             "model_yaml_forbidden=%s override_probe=%s topic_detail=%s "
