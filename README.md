@@ -168,7 +168,7 @@ Setup form:
 | `max_concurrency` | `10` | Max in-flight per-model-YAML + per-document-detail fetches |
 | `rate_limit_rpm` | `60` | Per-minute request cap for Omni's API |
 | `crawl_only_content_backed_workbooks` | `true` | Skip the temporary WORKBOOK models Omni creates for open sessions. Turn off only if named workbooks are missing from `/v1/documents`. |
-| `atlan_source_connection_map` | empty | JSON object mapping Omni connection IDs to Atlan source-database connection qualifiedNames, e.g. `{"omni-conn-id": "default/snowflake/1700000000"}`. When set, the connector emits Source-Table → Topic lineage, resolved at publish time; the mapped connection supplies the warehouse connector type, and publish only looks in the mapped connections. If two mapped connections of the same type hold the same database, schema and table, a topic may link to either. Database-agnostic. |
+| `atlan_source_connection_map` | empty | JSON object mapping Omni connection IDs to Atlan source-database connection qualifiedNames, e.g. `{"omni-conn-id": "default/snowflake/1700000000"}`. When set, the connector emits Source-Table → Topic lineage, resolved at publish time; the mapped connection supplies the warehouse connector type and scopes the lookup, so each topic links to tables in its own mapped connection. Database-agnostic. |
 
 ## Deployment to Atlan
 

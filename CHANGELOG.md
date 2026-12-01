@@ -45,10 +45,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   inputs carry an identity (connector type, database, schema, name) that
   Atlan's publish app matches against live assets. The worker no longer
   needs an Atlan API key for lineage, and a deleted asset that shares a
-  name is never picked. Publish's lookup is limited to the connections in
-  `atlan_source_connection_map`, so an unmapped connection holding the
-  same table is never picked. If two mapped connections of the same type
-  hold the same table, a topic may link to either.
+  name is never picked. Each table reference names its mapped Atlan
+  connection, and publish's lookup is limited to the connections in
+  `atlan_source_connection_map`, so a table that exists in two
+  connections of the same type links to the one its Omni connection is
+  mapped to.
 - **Lineage records carry `connectionQualifiedName`**, so deleting a
   connection also removes its lineage.
 - **`crawl_only_content_backed_workbooks` is on the setup form again**,
