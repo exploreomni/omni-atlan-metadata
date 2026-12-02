@@ -4,6 +4,28 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-02
+
+### Fixed
+
+- **Document 404s no longer degrade the content-backed-workbook filter.**
+  A 404 on `/v1/documents/{id}` means Omni listed the doc in
+  `/v1/documents` but the detail endpoint can't find it — a stale
+  listing cache, usually a soft-deleted doc. That's NOT evidence that
+  `document_model_ids` is incomplete, so it must not degrade.
+  Previously 404s were lumped with transient 5xx under
+  `document_detail`, and on a real tenant (omni-omni-1793300754-dhszk,
+  2026-11-11: 1,587 documents, 213 404s ≈ 13%) the filter degraded,
+  40k content-less workbooks queued, and the extract timed out at the
+  8h ceiling after reading 23k of 35k models.
+
+  404s now go to a new `document_detail_not_found` category that the
+  degrade threshold ignores. Transient failures (5xx, non-404 4xx,
+  network, parse) stay in `document_detail` and still degrade. The
+  periodic progress log line and the end-of-pass summary surface the
+  new counter; the degrade WARN was reworded to note how many 404s
+  were seen but not counted.
+
 ## [0.4.6] - 2026-11-04
 
 ### Fixed

@@ -1816,3 +1816,152 @@ def test_cci_shape_many_perms_denied_completes_without_recheck(monkeypatch):
     assert yaml_route.call_count == 60, (
         f"expected 60 YAML calls (no recheck), got {yaml_route.call_count}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 0.4.7 — document 404s don't degrade the content-backed-workbook filter
+#
+# Observed on a real tenant (omni-omni-1793300754-dhszk, 2026-11-11): Omni
+# listed 1,587 documents, 213 of which 404'd on /v1/documents/{id}. That is
+# 13% — above the 2% transient-failure degrade threshold. Pre-0.4.7 the
+# filter degraded, 40k content-less workbooks queued, the extract timed
+# out at the 8h ceiling. A 404 is "Omni listed it but detail can't find
+# it" (soft-deleted, stale index cache), not evidence that
+# document_model_ids is incomplete, so it must not feed degrade.
+# ---------------------------------------------------------------------------
+
+@respx.mock
+def test_document_404_goes_to_not_found_counter_not_document_detail():
+    """One 404, one 500 across two documents. 404 -> document_detail_not_found;
+    500 -> document_detail (the transient bucket)."""
+    respx.get("https://test.omniapp.co/api/v1/connections").mock(
+        return_value=httpx.Response(200, json={"connections": []})
+    )
+    respx.get("https://test.omniapp.co/api/v1/models").mock(
+        return_value=httpx.Response(200, json={"records": [], "pageInfo": {"hasNextPage": False}})
+    )
+    respx.get("https://test.omniapp.co/api/v1/folders").mock(
+        return_value=httpx.Response(200, json={"records": [], "pageInfo": {"hasNextPage": False}})
+    )
+    respx.get("https://test.omniapp.co/api/v1/documents").mock(
+        return_value=httpx.Response(200, json={
+            "records": [{"identifier": "gone"}, {"identifier": "flaky"}],
+            "pageInfo": {"hasNextPage": False},
+        })
+    )
+    respx.get("https://test.omniapp.co/api/v1/documents/gone").mock(
+        return_value=httpx.Response(404, text='{"detail":"not found"}')
+    )
+    respx.get("https://test.omniapp.co/api/v1/documents/flaky").mock(
+        return_value=httpx.Response(500, text="server error")
+    )
+
+    client = make_client()
+    client.fetch_snapshot()
+    assert client._failures["document_detail_not_found"] == 1
+    assert client._failures["document_detail"] == 1
+
+
+@respx.mock
+def test_document_404s_above_threshold_do_not_degrade_filter(monkeypatch):
+    """The actual customer shape: 13% of documents 404, 0 transient failures.
+    Pre-0.4.7 this degraded the filter and queued the full model set for a
+    doomed 8h crawl. Post-0.4.7 the filter stays on."""
+    client = _quiet_client(monkeypatch)
+    # 100 documents: 13 return 404, 87 return a modelId
+    doc_records = [{"identifier": f"doc{i}"} for i in range(100)]
+    respx.get("https://test.omniapp.co/api/v1/connections").mock(
+        return_value=httpx.Response(200, json={"connections": []})
+    )
+    respx.get("https://test.omniapp.co/api/v1/models").mock(
+        return_value=httpx.Response(200, json={
+            "records": [
+                {"id": "shared1", "modelKind": "SHARED"},
+                {"id": "wb_backed", "modelKind": "WORKBOOK",
+                 "baseModelId": "shared1", "name": "Live Workbook"},
+                # A content-less named workbook — the filter is what drops it.
+                {"id": "wb_orphan", "modelKind": "WORKBOOK",
+                 "baseModelId": "shared1", "name": "Ephemeral WB"},
+            ],
+            "pageInfo": {"hasNextPage": False},
+        })
+    )
+    respx.get("https://test.omniapp.co/api/v1/folders").mock(
+        return_value=httpx.Response(200, json={"records": [], "pageInfo": {"hasNextPage": False}})
+    )
+    respx.get("https://test.omniapp.co/api/v1/documents").mock(
+        return_value=httpx.Response(200, json={
+            "records": doc_records, "pageInfo": {"hasNextPage": False},
+        })
+    )
+    for i in range(13):
+        respx.get(f"https://test.omniapp.co/api/v1/documents/doc{i}").mock(
+            return_value=httpx.Response(404, text="gone")
+        )
+    for i in range(13, 100):
+        # Point them all at wb_backed so it's content-backed.
+        respx.get(f"https://test.omniapp.co/api/v1/documents/doc{i}").mock(
+            return_value=httpx.Response(200, json={"modelId": "wb_backed"})
+        )
+    # YAML for the models that survive the filter.
+    for mid in ("shared1", "wb_backed"):
+        _mock_yaml(mid, {})
+    # wb_orphan shouldn't get fetched; if it does the test will still pass
+    # as long as the assertions hold, but mock it defensively to catch a
+    # filter regression loudly.
+    _mock_yaml("wb_orphan", {})
+    respx.get(
+        "https://test.omniapp.co/api/v1/models/wb_backed/yaml", params={"mode": "extension"},
+    ).mock(return_value=httpx.Response(200, json={"files": {}}))
+
+    snapshot = client.fetch_snapshot()
+
+    # 13 404s, 0 transient failures, filter STAYS ON (crawl_only_content_backed_workbooks=True).
+    assert client._failures["document_detail_not_found"] == 13
+    assert client._failures["document_detail"] == 0
+    assert snapshot["crawl_only_content_backed_workbooks"] is True
+    # wb_orphan (content-less workbook) is dropped from the model set that
+    # topics are fetched for; the filter did NOT degrade.
+    yaml_calls = [r for r in respx.calls if "/yaml" in str(r.request.url)
+                  and "wb_orphan" in str(r.request.url)]
+    assert yaml_calls == [], (
+        "wb_orphan YAML was fetched — filter degraded despite 404s not counting"
+    )
+
+
+@respx.mock
+def test_transient_document_failures_still_degrade(monkeypatch):
+    """Regression fence for the degrade path: a run with 5xx (not 404)
+    failures above threshold still flips the filter off, so we don't delete
+    named workbooks on incomplete evidence."""
+    client = _quiet_client(monkeypatch)
+    respx.get("https://test.omniapp.co/api/v1/connections").mock(
+        return_value=httpx.Response(200, json={"connections": []})
+    )
+    respx.get("https://test.omniapp.co/api/v1/models").mock(
+        return_value=httpx.Response(200, json={"records": [], "pageInfo": {"hasNextPage": False}})
+    )
+    respx.get("https://test.omniapp.co/api/v1/folders").mock(
+        return_value=httpx.Response(200, json={"records": [], "pageInfo": {"hasNextPage": False}})
+    )
+    doc_records = [{"identifier": f"d{i}"} for i in range(100)]
+    respx.get("https://test.omniapp.co/api/v1/documents").mock(
+        return_value=httpx.Response(200, json={
+            "records": doc_records, "pageInfo": {"hasNextPage": False},
+        })
+    )
+    # 50 of 100 return 500 (transient) -> way above 2%
+    for i in range(50):
+        respx.get(f"https://test.omniapp.co/api/v1/documents/d{i}").mock(
+            return_value=httpx.Response(500)
+        )
+    for i in range(50, 100):
+        respx.get(f"https://test.omniapp.co/api/v1/documents/d{i}").mock(
+            return_value=httpx.Response(200, json={"modelId": f"m{i}"})
+        )
+
+    snapshot = client.fetch_snapshot()
+    assert client._failures["document_detail"] == 50
+    assert client._failures["document_detail_not_found"] == 0
+    # Filter degraded as a result of the transient failures.
+    assert snapshot["crawl_only_content_backed_workbooks"] is False
