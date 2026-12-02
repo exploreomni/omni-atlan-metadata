@@ -180,6 +180,12 @@ _FAILURE_CATEGORIES = (
     "override_probe",
     "topic_detail",
     "document_detail",
+    # Split out from `document_detail` so a 404 — Omni listed the doc in
+    # /v1/documents but the detail endpoint can't find it, usually a
+    # soft-deleted doc still in the listing cache — does NOT count toward
+    # the degrade threshold. Expected rate observed in the field: ~13%.
+    # Transient 5xx / network still goes to `document_detail` and degrades.
+    "document_detail_not_found",
 )
 
 # Per-run stats that are not failures. Surfaced on the progress line next to
@@ -1413,6 +1419,22 @@ class ClientClass:
             return {}
         try:
             detail = self.get_document(identifier)
+        except NonRetryableOmniApiError as exc:
+            # A 404 means Omni listed the doc in /v1/documents but its detail
+            # endpoint can't find it — usually a soft-deleted doc still in
+            # the listing cache. That is NOT evidence that document_model_ids
+            # is incomplete, so don't let it degrade the workbook filter. Put
+            # it in a separate bucket; transient failures (5xx / network /
+            # non-404 4xx) stay in `document_detail` and still degrade. Seen
+            # in the field at ~13% on one tenant, which was enough to flip
+            # the filter off and queue 75k models for an 8h crawl.
+            category = (
+                "document_detail_not_found"
+                if getattr(exc, "status_code", None) == 404
+                else "document_detail"
+            )
+            self._swallow(category, f"identifier={identifier}", exc)
+            return {}
         except Exception as exc:
             self._swallow("document_detail", f"identifier={identifier}", exc)
             return {}
@@ -1572,7 +1594,15 @@ class ClientClass:
         # Thresholded, not any-failure: flipping this off widens the crawl from
         # ~10% of models to 100%, so a single transient 500 among thousands of
         # documents must not do it. Mirrors _MODEL_YAML_FAILURE_ABORT_THRESHOLD.
+        # Only transient failures feed the degrade threshold. 404s go to
+        # `document_detail_not_found` and are excluded here — a 404 is Omni
+        # saying "that doc is gone", not "I failed to fetch it", so it's
+        # evidence the index was stale, NOT that document_model_ids is
+        # incomplete. One tenant saw 213 404s in 1,587 documents (~13%) and
+        # 0 transient failures; before this split it degraded the filter
+        # and queued 75k models for an 8h crawl that timed out.
         doc_failures = self._failures.get("document_detail", 0)
+        doc_not_found = self._failures.get("document_detail_not_found", 0)
         doc_failure_rate = doc_failures / max(len(documents), 1)
         if (
             doc_failure_rate > _DOCUMENT_DETAIL_DEGRADE_THRESHOLD
@@ -1580,11 +1610,19 @@ class ClientClass:
         ):
             logger.warning(
                 f"document-detail fetch failed for {doc_failures}/{len(documents)} "
-                f"documents; document_model_ids is incomplete. Degrading "
-                f"crawl_only_content_backed_workbooks to False for this run so "
-                f"named workbooks are not dropped on incomplete evidence."
+                f"documents (not counting {doc_not_found} 404s, which are "
+                f"stale listings rather than fetch failures); document_model_ids "
+                f"is incomplete. Degrading crawl_only_content_backed_workbooks "
+                f"to False for this run so named workbooks are not dropped on "
+                f"incomplete evidence."
             )
             crawl_only_content_backed_workbooks = False
+        elif doc_not_found:
+            logger.info(
+                f"document-detail returned 404 for {doc_not_found}/{len(documents)} "
+                f"documents (stale index, not counted toward the degrade "
+                f"threshold); filter stays on."
+            )
 
         topic_models = [
             m for m in models
@@ -1634,7 +1672,8 @@ class ClientClass:
                         f"model_yaml={self._failures['model_yaml']}, "
                         f"model_yaml_forbidden={self._failures['model_yaml_forbidden']}, "
                         f"topic_detail={self._failures['topic_detail']}, "
-                        f"document_detail={self._failures['document_detail']}}}"
+                        f"document_detail={self._failures['document_detail']}, "
+                        f"document_detail_not_found={self._failures['document_detail_not_found']}}}"
                     )
 
         # Threshold check: abort BEFORE the transformer runs if the model pass
@@ -1661,6 +1700,8 @@ class ClientClass:
             f"override_probe={self._failures['override_probe']} "
             f"topic_detail={self._failures['topic_detail']} "
             f"document_detail={self._failures['document_detail']}/{len(documents)} "
+            f"document_detail_not_found="
+            f"{self._failures['document_detail_not_found']}/{len(documents)} "
             f"stats: "
             f"topic_detail_404_keys_cached={self._stats['topic_detail_404_keys_cached']} "
             f"topic_detail_probe_b_skipped="
