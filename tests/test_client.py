@@ -347,7 +347,7 @@ def test_fetch_snapshot_yaml_failure_skips_model_but_continues():
             return_value=httpx.Response(404)
         )
 
-    snapshot = make_client().fetch_snapshot()
+    snapshot = make_client().fetch_snapshot(max_transient_failure_rate=1.0)
     assert len(snapshot["topics"]) == 5
     assert {t["modelId"] for t in snapshot["topics"]} == {"mod2", "mod3", "mod4", "mod5", "mod6"}
 
@@ -384,6 +384,74 @@ def test_fetch_snapshot_resolves_document_model_ids_concurrently():
     assert sorted(snapshot["document_model_ids"]) == ["mod1", "mod2"]
 
 
+def _mock_document_pass(details: dict[str, httpx.Response], records: list[dict]) -> None:
+    """Mock an org with no connections or models and the given documents."""
+    empty = {"records": [], "pageInfo": {"hasNextPage": False}}
+    respx.get("https://test.omniapp.co/api/v1/connections").mock(
+        return_value=httpx.Response(200, json={"connections": []})
+    )
+    respx.get("https://test.omniapp.co/api/v1/models").mock(
+        return_value=httpx.Response(200, json=empty)
+    )
+    respx.get("https://test.omniapp.co/api/v1/folders").mock(
+        return_value=httpx.Response(200, json=empty)
+    )
+    respx.get("https://test.omniapp.co/api/v1/documents").mock(
+        return_value=httpx.Response(
+            200, json={"records": records, "pageInfo": {"hasNextPage": False}}
+        )
+    )
+    for identifier, response in details.items():
+        respx.get(f"https://test.omniapp.co/api/v1/documents/{identifier}").mock(
+            return_value=response
+        )
+
+
+@respx.mock
+def test_document_detail_without_model_id_counts_toward_the_degrade_threshold():
+    """A 200 with no modelId leaves the content set as short as a failed fetch
+    does, so it must count: otherwise the aggressive filter drops real
+    workbooks and the threshold never notices."""
+    _mock_document_pass(
+        {
+            "doc1": httpx.Response(200, json={"queryPresentations": []}),
+            "doc2": httpx.Response(200, json={"modelId": "mod2"}),
+        },
+        [{"identifier": "doc1"}, {"identifier": "doc2"}],
+    )
+    client = make_client()
+    snapshot = client.fetch_snapshot()
+
+    assert client._failures["document_detail"] == 1
+    assert snapshot["crawl_only_content_backed_workbooks"] is False
+
+
+@respx.mock
+def test_document_without_identifier_counts_toward_the_degrade_threshold():
+    """A listed document with no identifier cannot be fetched; it is a missing
+    entry in the content set, not something to skip silently."""
+    _mock_document_pass(
+        {"doc2": httpx.Response(200, json={"modelId": "mod2"})},
+        [{"name": "no identifier"}, {"identifier": "doc2"}],
+    )
+    client = make_client()
+    snapshot = client.fetch_snapshot()
+
+    assert client._failures["document_detail"] == 1
+    assert snapshot["crawl_only_content_backed_workbooks"] is False
+
+
+def test_workbook_filter_matches_kind_and_id_however_they_arrive():
+    """The client skips topics for exactly the workbooks the transformer
+    leaves out, whatever the case of modelKind or the type of the id."""
+    from app.model_filter import is_workbook_without_content
+
+    lower = {"id": "wb1", "modelKind": "workbook", "name": "Named"}
+    assert is_workbook_without_content(lower, set(), aggressive=True)
+    assert ClientClass._is_workbook_without_content(lower, set(), aggressive=True)
+    assert not is_workbook_without_content({"id": 7, "modelKind": "WORKBOOK"}, {"7"}, aggressive=True)
+
+
 @respx.mock
 def test_fetch_snapshot_document_detail_failure_skips_but_continues():
     """A failed document detail call does not abort the rest of the batch."""
@@ -412,7 +480,7 @@ def test_fetch_snapshot_document_detail_failure_skips_but_continues():
         return_value=httpx.Response(200, json={"modelId": "mod2"})
     )
 
-    snapshot = make_client().fetch_snapshot()
+    snapshot = make_client().fetch_snapshot(max_transient_failure_rate=1.0)
     assert snapshot["document_model_ids"] == ["mod2"]
 
 
@@ -603,7 +671,7 @@ def test_fetch_snapshot_topic_detail_failure_falls_back_to_yaml():
         return_value=httpx.Response(500, text="Server Error")
     )
 
-    snapshot = make_client().fetch_snapshot()
+    snapshot = make_client().fetch_snapshot(max_transient_failure_rate=1.0)
     assert len(snapshot["topics"]) == 1
     topic = snapshot["topics"][0]
     assert topic["name"] == "orders"
@@ -750,7 +818,7 @@ def test_workbook_extension_fetch_failure_collapses_to_shared_owner():
         return_value=httpx.Response(404)
     )
 
-    snapshot = make_client().fetch_snapshot(crawl_only_content_backed_workbooks=False)
+    snapshot = make_client().fetch_snapshot(max_transient_failure_rate=1.0, crawl_only_content_backed_workbooks=False)
     topics_by_model = {t["modelId"]: t for t in snapshot["topics"]}
     # Both topic rows collapse to the SHARED ancestor's model id.
     assert topics_by_model["wb1"]["owningModelId"] == "shared1"
@@ -935,7 +1003,7 @@ def test_module_imports():
     or signature error in it."""
     import app.typedefs  # noqa: F401
     import app.client    # noqa: F401
-    import app.activities  # noqa: F401
+    import app.omni_app  # noqa: F401
     import app.handler  # noqa: F401
 
 
@@ -987,7 +1055,7 @@ def test_module_imports():
     error in it -- a removed attribute once left an orphaned _str() call."""
     import app.typedefs  # noqa: F401
     import app.client  # noqa: F401
-    import app.activities  # noqa: F401
+    import app.omni_app  # noqa: F401
     import app.handler  # noqa: F401
 
 
@@ -1069,6 +1137,69 @@ def test_schema_namespaced_topic_derives_without_api():
     assert len(detail["viewSources"]) == 2
 
 
+def test_same_short_name_in_two_catalogs_does_not_resolve_to_either():
+    """Two views that share a short name must not resolve silently to whichever
+    file came first. The schema-only form `analytics__orders` is claimed by
+    both catalogs, so it is withheld and the topic falls through to the API;
+    each fully qualified form still resolves to its own view."""
+    files = {
+        "PROD.ANALYTICS/orders.view":
+            "schema: ANALYTICS\ntable_name: ORDERS\ncatalog: PROD\n",
+        "DEV.ANALYTICS/orders.view":
+            "schema: ANALYTICS\ntable_name: ORDERS\ncatalog: DEV\n",
+    }
+    ambiguous: dict[str, set[str]] = {}
+    views = ClientClass._views_from_payload(files, ambiguous=ambiguous)
+
+    assert "analytics__orders" not in views
+    assert "orders" not in views
+    assert views["prod_analytics__orders"]["catalog"] == "PROD"
+    assert views["dev_analytics__orders"]["catalog"] == "DEV"
+    assert ambiguous["analytics__orders"] == set(files)
+    assert ambiguous["orders"] == set(files)
+
+
+def test_identical_view_bodies_under_one_name_are_not_ambiguous():
+    """Byte-identical copies resolve to the same fields whichever wins, so they
+    are not a collision."""
+    files = {
+        "PROD.ANALYTICS/orders.view": _VIEW_BODY,
+        "DEV.ANALYTICS/orders.view": _VIEW_BODY,
+    }
+    ambiguous: dict[str, set[str]] = {}
+    views = ClientClass._views_from_payload(files, ambiguous=ambiguous)
+    assert "analytics__orders" in views
+    assert ambiguous == {}
+
+
+def test_ambiguous_view_name_falls_through_to_the_api():
+    """A topic whose base_view is an ambiguous short name is not derived
+    locally from the wrong catalog."""
+    client = make_client()
+    files = {
+        "PROD.ANALYTICS/orders.view":
+            "schema: ANALYTICS\ntable_name: ORDERS\ncatalog: PROD\n",
+        "DEV.ANALYTICS/orders.view":
+            "schema: ANALYTICS\ntable_name: ORDERS\ncatalog: DEV\n",
+    }
+    views = client._views_from_payload(files)
+    assert client._topic_detail_from_views(
+        {"base_view": "analytics__orders"}, "analytics__orders", views, {}
+    ) is None
+
+
+def test_ambiguous_view_names_are_counted_once_per_run():
+    """The run reports how many view names it withheld, counting each name
+    once however many inheriting models carry the same files."""
+    client = make_client()
+    ambiguous = {"analytics__orders": {"PROD.ANALYTICS/orders.view",
+                                       "DEV.ANALYTICS/orders.view"}}
+    client._note_ambiguous_views(ambiguous, "model-1")
+    client._note_ambiguous_views(ambiguous, "model-2")
+    client._note_ambiguous_views({}, "model-3")
+    assert client._stats["ambiguous_view_names"] == 1
+
+
 def test_genuinely_absent_view_still_gives_up():
     """The fix must not paper over a view that really is missing."""
     client = make_client()
@@ -1133,9 +1264,12 @@ def _mock_yaml(model_id: str, files: dict, mode: str = "combined"):
 
 
 def _capture(monkeypatch, level: str) -> list[str]:
+    # Log calls are %-style, so the message and its args arrive separately;
+    # render them the way the logger does.
     lines: list[str] = []
     monkeypatch.setattr(
-        f"app.client.logger.{level}", lambda msg, *a, **k: lines.append(str(msg))
+        f"app.client.logger.{level}",
+        lambda msg, *a, **k: lines.append(str(msg) % a if a else str(msg)),
     )
     return lines
 
@@ -1457,6 +1591,47 @@ def test_contiguous_forbidden_models_cost_two_requests_each_and_never_abort(monk
     assert any("no access to f3" in w for w in forbidden_logs), "body snippet missing"
 
 
+@respx.mock
+def test_forbidden_models_are_logged_with_their_identity_and_summarised(monkeypatch):
+    """A token that cannot read some models' YAML is normal (thousands on one
+    org). Each skipped model is logged with what an operator needs to scope
+    the token, and the run ends with counts by modelKind and connection. A
+    permanent 403 is never re-checked, so its log must not claim it was."""
+    client = _quiet_client(monkeypatch)
+    warnings = _capture(monkeypatch, "warning")
+    models = [
+        {"id": "f1", "name": "Sales", "modelKind": "SHARED", "connectionId": "c1"},
+        {"id": "f2", "name": "Ops", "modelKind": "SHARED", "connectionId": "c2"},
+        {"id": "f3", "name": "Mkt", "modelKind": "SHARED", "connectionId": "c1",
+         "baseModelId": "b9"},
+    ]
+    _mock_listings(models + [{"id": "ok1", "modelKind": "SHARED"}])
+    for m in models:
+        respx.get(
+            f"https://test.omniapp.co/api/v1/models/{m['id']}/yaml",
+            params={"mode": "combined"},
+        ).mock(return_value=httpx.Response(
+            403, text="You do not have permission to read the model yaml"))
+    # One readable model, so the run is not judged wholly forbidden.
+    _mock_yaml("ok1", {"orders.topic": _ORDERS_TOPIC})
+    respx.get("https://test.omniapp.co/api/v1/models/ok1/topic/orders").mock(
+        return_value=httpx.Response(404)
+    )
+
+    client.fetch_snapshot(max_concurrency=1)
+
+    per_model = [w for w in warnings if "model YAML forbidden" in w]
+    assert len(per_model) == 3
+    f3 = next(w for w in per_model if "model_id=f3" in w)
+    for part in ("name='Mkt'", "modelKind=SHARED", "connectionId=c1", "baseModelId=b9"):
+        assert part in f3, f"{part} missing from {f3!r}"
+    assert not any("re-check" in w for w in per_model)
+
+    summary = next(w for w in warnings if "returned 403 for their YAML" in w)
+    assert "'SHARED': 3" in summary
+    assert "'c1': 2" in summary and "'c2': 1" in summary
+
+
 def _mock_estate(n_models: int, n_forbidden: int) -> None:
     """n_models plain models, the first n_forbidden of which 403 on YAML."""
     _mock_listings([{"id": f"m{i:03d}"} for i in range(n_models)])
@@ -1472,14 +1647,12 @@ def _mock_estate(n_models: int, n_forbidden: int) -> None:
 
 @respx.mock
 def test_partial_forbidden_estate_now_completes(monkeypatch):
-    """0.4.3: the 30% ratio-abort was removed. A partial-permission estate
-    (CCI's shape: 2,800 of 6,163 forbidden with the per-model-perms body)
-    now completes with the readable models rather than aborting the run.
-    The only abort check left is "every model forbidden"."""
-    from app.client import _FORBIDDEN_ABORT_MIN_MODELS
+    """A partial-permission estate (over a third of models forbidden with the
+    per-model-perms body) completes with the readable models rather than
+    aborting the run. The only abort check is "every model forbidden"."""
 
     client = _quiet_client(monkeypatch)
-    n = _FORBIDDEN_ABORT_MIN_MODELS + 10
+    n = 60
     _mock_estate(n, n_forbidden=n // 3 + 1)  # just over 30%
 
     snapshot = client.fetch_snapshot(max_concurrency=4)
@@ -1504,11 +1677,10 @@ def test_every_model_forbidden_aborts(monkeypatch):
 
 @respx.mock
 def test_forbidden_share_at_or_below_ratio_completes_and_lists_ids(monkeypatch):
-    from app.client import _FORBIDDEN_ABORT_MIN_MODELS
 
     client = _quiet_client(monkeypatch)
     warnings = _capture(monkeypatch, "warning")
-    n = _FORBIDDEN_ABORT_MIN_MODELS + 10
+    n = 60
     _mock_estate(n, n_forbidden=10)  # ~17%
 
     snapshot = client.fetch_snapshot(max_concurrency=4)
@@ -1818,6 +1990,41 @@ def test_cci_shape_many_perms_denied_completes_without_recheck(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, True),
+        ("", True),
+        ("null", True),
+        (True, True),
+        ("true", True),
+        (False, False),
+        ("false", False),
+        ("0", False),
+    ],
+)
+def test_tls_verification_is_off_only_when_explicitly_turned_off(raw, expected):
+    """Credential extras arrive as strings. A blank or unset value must keep
+    TLS verification on, and the string "false" must mean off."""
+    from app.client import ClientClass
+
+    creds = {"omni_base_url": "https://test.omniapp.co/api", "omni_api_token": "tok-test"}
+    if raw is not None:
+        creds["verify_ssl"] = raw
+    client = ClientClass(credentials=creds, rpm=0)
+    assert client._credentials.verify_ssl is expected
+
+
+@pytest.mark.parametrize("raw", ["", "null", None])
+def test_a_blank_timeout_falls_back_to_the_default(raw):
+    from app.client import ClientClass
+
+    creds = {"omni_base_url": "https://test.omniapp.co/api", "omni_api_token": "tok-test"}
+    if raw is not None:
+        creds["timeout_seconds"] = raw
+    assert ClientClass(credentials=creds, rpm=0)._credentials.timeout_seconds == 30
+
+
 # ---------------------------------------------------------------------------
 # 0.4.7 — document 404s don't degrade the content-backed-workbook filter
 #
@@ -1857,7 +2064,7 @@ def test_document_404_goes_to_not_found_counter_not_document_detail():
     )
 
     client = make_client()
-    client.fetch_snapshot()
+    client.fetch_snapshot(max_transient_failure_rate=1.0)
     assert client._failures["document_detail_not_found"] == 1
     assert client._failures["document_detail"] == 1
 
@@ -1960,7 +2167,7 @@ def test_transient_document_failures_still_degrade(monkeypatch):
             return_value=httpx.Response(200, json={"modelId": f"m{i}"})
         )
 
-    snapshot = client.fetch_snapshot()
+    snapshot = client.fetch_snapshot(max_transient_failure_rate=1.0)
     assert client._failures["document_detail"] == 50
     assert client._failures["document_detail_not_found"] == 0
     # Filter degraded as a result of the transient failures.

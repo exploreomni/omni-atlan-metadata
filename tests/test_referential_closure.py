@@ -33,10 +33,22 @@ def _referenced(entity: dict[str, Any]) -> Iterator[tuple[str, str, str]]:
     """Yield (relationship_name, referenced_typeName, referenced_qualifiedName).
 
     Covers both shapes the transformer emits: a single ref dict, and a list of
-    ref dicts (Process `inputs` / `outputs`). Yields refs with a missing or empty
+    ref dicts (Process `inputs` / `outputs`, under `relationshipAttributes` or
+    `attributes`). Yields refs with a missing or empty
     qualifiedName as well — a malformed ref is a defect, not something to skip.
     """
-    for rel_name, ref in (entity.get("relationshipAttributes") or {}).items():
+    # Source-lineage Processes carry their refs on `attributes` (publish's
+    # ARS resolver reads them there). ARS refs are resolved against another
+    # connector's assets at publish time, so only plain refs are checked.
+    rels = dict(entity.get("relationshipAttributes") or {})
+    for rel_name in ("inputs", "outputs"):
+        refs = (entity.get("attributes") or {}).get(rel_name)
+        if isinstance(refs, list):
+            rels.setdefault(rel_name, [
+                r for r in refs
+                if isinstance(r, dict) and "arsIdentity" not in (r.get("attributes") or {})
+            ])
+    for rel_name, ref in rels.items():
         for candidate in (ref if isinstance(ref, list) else [ref]):
             if not isinstance(candidate, dict):
                 continue
@@ -106,24 +118,10 @@ def assert_no_duplicate_qualified_names(entities: list[dict[str, Any]]) -> None:
         )
 
 
-class _AlwaysTableResolver:
-    """Preserves the pre-0.4.5 behaviour (hard-coded `Table` on lineage inputs)
-    for closure tests that don't care about dynamic type resolution — only
-    that references land at all. Tests that exercise typeName semantics live
-    in `test_transformer.py` and `test_atlan_catalog.py`."""
-
-    enabled = True
-    stats: dict[str, int] = {}
-
-    def resolve_type(self, qualified_name: str) -> str:
-        return "Table"
-
-
 def _transform(snapshot: dict[str, Any], source_map: dict[str, str] | None = None):
     return OmniMetadataTransformer(
         connection_epoch_ms=EPOCH,
         atlan_source_connection_map=source_map or {},
-        source_type_resolver=_AlwaysTableResolver(),
     ).transform(snapshot=snapshot)
 
 
@@ -193,12 +191,18 @@ def test_baseline_snapshot_is_referentially_closed():
     entities = _transform(snapshot, source_map={"conn1": SOURCE_CONN_QN})
 
     # Guard against a vacuous pass: the baseline must actually emit references,
-    # including a folder edge and a warehouse Table edge. Relationship key is
+    # including a folder edge and a warehouse edge. Relationship key is
     # `omniV01Folder` (the typedef-declared name); `folder` was the pre-fix
-    # name that Atlan silently dropped on write.
+    # name that Atlan silently dropped on write. The warehouse edge is an ARS
+    # lookup that publish resolves, so it is checked for presence here and
+    # left out of the closure check.
     rels = [r for e in entities for r in _referenced(e)]
     assert any(rel == "omniV01Folder" for rel, _, _ in rels), "baseline emits no folder edge"
-    assert any(t == "Table" for _, t, _ in rels), "baseline emits no warehouse edge"
+    assert any(
+        "arsIdentity" in (i.get("attributes") or {})
+        for e in entities
+        for i in (e.get("attributes") or {}).get("inputs") or []
+    ), "baseline emits no warehouse edge"
 
     assert_referentially_closed(entities)
     assert_no_duplicate_qualified_names(entities)

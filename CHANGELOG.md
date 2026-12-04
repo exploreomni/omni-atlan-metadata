@@ -4,6 +4,107 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-01
+
+Includes the 0.4.7 fix below.
+
+### Changed
+
+- **Moved to Atlan application-sdk v3, running natively.** One `OmniApp`
+  replaces the v2 workflow and activities classes. The crawl and transform
+  run as one task, and Atlan's publish app writes the result, so the
+  connector no longer needs Atlan's Argo crossover. The setup and
+  credential forms, the extract → publish pipeline and `app.yaml` are
+  generated from `contract/app.pkl`. The marketplace card keeps
+  `package_id: @omni/omni` and the credential name stays
+  `atlan-connectors-omni`, so existing connections keep working.
+- **Typedefs are no longer registered by the app.** The platform
+  provisions them.
+- **Publish deletes assets Omni no longer returns**, through publish's own
+  diff.
+- **Local debug output, the playground page and the v2 end-to-end script
+  are removed.** `main.py` runs the v3 combined dev server, and
+  `scripts/local_crawl.py` still runs a crawl without the platform.
+- **Runtime base image is `app-runtime-base:3`**, the floating tag, so base
+  CVE fixes ship with each rebuild. Rebuild and scan the image at each release.
+- **The crawl checkpoint is deleted after a successful run.** RETAINED files
+  are not cleaned up by the platform.
+- **The lockfile resolves against public PyPI**, and vulnerable
+  transitive dependencies are upgraded: anyio 4.16.0, cryptography 50.0.2,
+  python-multipart 0.0.33, starlette 1.10.0, urllib3 2.8.0. This clears
+  9 HIGH/CRITICAL CVEs that 0.4.6 also carried. It replaces Dependabot PRs
+  #9, #11 and #16.
+
+### Added
+
+- **A crawl with transient fetch failures fails instead of publishing a
+  thin result.** Publish deletes what a run does not return, so a swallowed
+  5xx, timeout or burst 403 would delete the asset behind it on the next run.
+  Failures a retry cannot fix (404, permission 403, unparseable payload) stay
+  tolerated. Every attempt but the last fails on any transient failure and the
+  retry resumes from the checkpoint; the last tolerates up to 2% per category.
+  Seen on a real org: one flaky fetch dropped a topic-to-dashboard edge from
+  one of two otherwise identical crawls.
+- **A failed crawl resumes instead of starting over.** Finished models
+  are checkpointed to object storage every 2 minutes. A retried attempt
+  skips them and re-fetches only what is left, or what failed. The crawl
+  task now allows 3 attempts of up to 8h each, 22h in total. A model is
+  restored only if its crawl was complete; one that lost a topic's detail,
+  the override probe or its YAML to a temporary failure is fetched again.
+  Omni errors that a retry cannot fix (401, a 403 whose body says the token
+  has no permission, a bad request) fail at once instead of being retried.
+  A 403 that may be a burst refusal is still retried.
+- **Warehouse lineage resolves at publish time.** Source → topic lineage
+  inputs carry an identity (connector type, database, schema, name) that
+  Atlan's publish app matches against live assets. The worker no longer
+  needs an Atlan API key for lineage, and a deleted asset that shares a
+  name is never picked. Each table reference names its mapped Atlan
+  connection, and publish's lookup is limited to the connections in
+  `atlan_source_connection_map`, so a table that exists in two
+  connections of the same type links to the one its Omni connection is
+  mapped to.
+- **Lineage records carry `connectionQualifiedName`**, so deleting a
+  connection also removes its lineage.
+- **`crawl_only_content_backed_workbooks` is on the setup form again**,
+  default on. A workflow saved without it keeps the filter on.
+- **Better logs for models Omni forbids.** Each model whose YAML returns
+  403 is logged with its name, kind, connection and base model. The run
+  ends with counts by kind and by connection.
+
+### Fixed
+
+- **Restricted documents and folders keep their scope.** Omni returns
+  `scope` as `restricted` or `organization`; `restricted` was dropped, so
+  personal and narrowly shared documents arrived with no `omniV01Scope`
+  and could not be filtered. It is now emitted as `RESTRICTED`. This needs
+  the `RESTRICTED` value on the tenant's `OmniV01Scope` enum (atlanhq/models);
+  seed it before deploying this version.
+
+- **A view name claimed by two different `.view` files no longer resolves
+  to the first one.** `PROD.ANALYTICS/orders.view` and
+  `DEV.ANALYTICS/orders.view` both answer to `analytics__orders`, and a
+  topic using that name took whichever file was read first, so its catalog,
+  schema and warehouse lineage could point at the wrong table. Such a name
+  is now withheld and the topic is resolved through the topic API. Fully
+  qualified names still resolve locally. Each withheld name is logged and
+  counted as `ambiguous_view_names`.
+
+- **Every document that yields no model counts toward the workbook-filter
+  safety threshold.** A listed document with no identifier, or a document
+  whose detail has no `modelId`, was skipped without being counted. The list
+  of models in use came up short, the 2% threshold never tripped, and named
+  workbooks could be filtered out while the run reported success.
+
+- **The client and the transformer apply one workbook filter.** They had
+  separate copies that differed: the transformer compared `modelKind`
+  case-sensitively and ids by raw value. A workbook reported as `workbook`
+  had its topics skipped by the client but was still emitted, with no
+  topics. Both now call `app.model_filter.is_workbook_without_content`.
+
+- **`verify_ssl` is parsed as a flag.** A blank value keeps TLS
+  verification on, and the string `false` turns it off. Before, a blank
+  value turned it off and `"false"` left it on.
+
 ## [0.4.7] - 2026-12-02
 
 ### Fixed

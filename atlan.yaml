@@ -1,17 +1,81 @@
+# Hand-maintained, not generated: contract/app.pkl sets emitAtlanYaml = false.
+# The toolkit's generated file carries a top-level `execution_mode: native`,
+# and publishing syncs this metadata block into the shared Global Marketplace
+# record, which would switch every tenant's Omni app to native at once. Native
+# is enabled per Version instead, through `deploy.execution_mode` below, and
+# released one tenant at a time. Keep `visibility` out of this file for the
+# same reason: it too is synced into the shared record.
+#
+# The entrypoint keeps the Argo package's card id (@omni/omni): existing
+# connections and scheduled runs resolve the app through it.
 name: omni-app
 app_id: 019e518e-7294-7ef3-8b02-2ebc1f7faaf0
-display_name: "Omni"
+display_name: Omni
 type: connector
-
-# Keeps the worker on stable (non-interruptible) capacity at a fixed size.
-# Interruptible + auto-resize from idle usage was yanking the worker mid-crawl
-# on several runs (Atlan feedback 2026-10-06). Must live here because the CLI
-# posts it as the Version config and each new deploy replaces it.
+icon_url: https://atlan-public.s3.eu-west-1.amazonaws.com/logos_and_icons/omni_logo.jpg
+argo_package_names:
+- '@omni/omni'
+build_tag: v1
+self_deployed_runtime: false
+entrypoints:
+- name: omni-app
+  display_name: Omni
+  icon_url: https://atlan-public.s3.eu-west-1.amazonaws.com/logos_and_icons/omni_logo.jpg
+  type: connector
+  package_id: '@omni/omni'
+  marketplace_card: true
 deploy:
-  workerCapacityType: on_demand
-  workerResources:
-    requests: {cpu: "1", memory: 4Gi}
-    limits:   {cpu: "2", memory: 6Gi}
+  execution_mode: native
+  splitDeploymentEnabled: true
+  dapr:
+    objectstore: true
+    secretstore: true
+    statestore: false
+    eventstore: false
+    subscription: false
+    configurationstore: false
+    lock: false
+  keda:
+    enabled: true
+    minReplicaCount: 0
+    temporal:
+      targetQueueSize: 5
+  resources:
+    requests:
+      cpu: '1'
+      memory: 4Gi
+    limits:
+      cpu: '2'
+      memory: 6Gi
+  # Recommend only: an auto-resize from idle usage starved the worker
+  # mid-crawl on several runs.
   vpa:
     enabled: true
-    updateMode: "Off"
+    updateMode: 'Off'
+  env:
+    ATLAN_APP_MODULE: app.omni_app:OmniApp
+  # Stable, non-interruptible capacity: interruptible nodes were reclaimed
+  # mid-crawl on several runs. A retry resumes from the last checkpoint,
+  # but each reclaim still costs up to one checkpoint interval and an
+  # attempt.
+  workerCapacityType: on_demand
+pools:
+  default:
+    keda:
+      enabled: true
+      minReplicaCount: 0
+      temporal:
+        targetQueueSize: 5
+    resources:
+      requests:
+        cpu: '1'
+        memory: 4Gi
+      limits:
+        cpu: '2'
+        memory: 6Gi
+    vpa:
+      enabled: true
+      updateMode: 'Off'
+    env:
+      ATLAN_APP_MODULE: app.omni_app:OmniApp
+dockerfile: ./Dockerfile

@@ -23,6 +23,8 @@ from typing import Any
 
 from application_sdk.observability.logger_adaptor import get_logger
 
+from app.model_filter import is_workbook_without_content
+
 logger = get_logger(__name__)
 
 # Atlan-side enum value sets — defensive normalization for upstream Omni
@@ -30,7 +32,10 @@ logger = get_logger(__name__)
 # dropped rather than emitted as invalid enums. Document type is derived
 # deterministically from `hasDashboard`, not normalized from a string.
 _MODEL_KINDS = {"SHARED", "WORKBOOK"}
-_SCOPES = {"ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED"}
+# Omni's API returns documents and folders as RESTRICTED or ORGANIZATION.
+# RESTRICTED needs the OmniV01Scope enum value added in atlanhq/models; a
+# tenant whose enum lacks it rejects the value.
+_SCOPES = {"ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED", "RESTRICTED"}
 
 
 def _epoch_ms(value: Any) -> int | None:
@@ -38,9 +43,9 @@ def _epoch_ms(value: Any) -> int | None:
 
     Atlan's date attributes (e.g. sourceUpdatedAt) are stored as epoch-ms
     integers. Passing an ISO string causes Atlas to reject the whole
-    entity on create — and with `maximum_attempts=1`, one unparseable
-    date fails a three-hour crawl. Return None on any parse failure so a
-    bad field is a missing attribute, not a lost run.
+    entity on create, and one unparseable date would fail a multi-hour
+    crawl. Return None on any parse failure so a bad field is a missing
+    attribute, not a lost run.
 
     A naive datetime is treated as UTC. Reading it in the container's
     local zone would silently mis-timestamp assets by whatever offset the
@@ -51,7 +56,7 @@ def _epoch_ms(value: Any) -> int | None:
     try:
         parsed = datetime.fromisoformat(str(value))
     except (ValueError, TypeError):
-        logger.warning("sourceUpdatedAt: unparseable datetime %r; dropping.", value)
+        logger.warning("sourceUpdatedAt: unparseable datetime %r; dropping.", value, exc_info=True)
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
@@ -63,7 +68,6 @@ class OmniMetadataTransformer:
         self,
         connection_epoch_ms: str,
         atlan_source_connection_map: dict[str, str] | None = None,
-        source_type_resolver: Any = None,
     ):
         if not connection_epoch_ms or not str(connection_epoch_ms).isdigit():
             raise ValueError(
@@ -73,7 +77,8 @@ class OmniMetadataTransformer:
         self.connection_qn = f"default/omni/{self.connection_epoch_ms}"
         # Omni-connection-id -> Atlan source-connection qualifiedName (e.g.
         # the Snowflake/BigQuery connection that backs an Omni model).
-        # Drives source-table -> topic Process emission only.
+        # Drives source-table -> topic Process emission only: its connector
+        # type scopes the publish-time lookup of each warehouse table.
         # Strip trailing slashes and whitespace on operator-supplied paths so a
         # value pasted as `default/snowflake/1700000000/` doesn't produce a
         # double-slash in the table qualifiedName and get rejected by Atlan.
@@ -85,12 +90,6 @@ class OmniMetadataTransformer:
             for k, v in (atlan_source_connection_map or {}).items()
             if k and v
         }
-        # Resolves warehouse QN -> Atlan typeName (Table / View /
-        # MaterialisedView). The hard-coded "Table" that `_processes_source_to_topic`
-        # used to emit caused ATLAS-404s on tenants where some sources were
-        # views. If None (local dev, no Atlan creds), source-lineage falls
-        # back to emitting nothing — we never guess `Table` again.
-        self.source_type_resolver = source_type_resolver
 
     # ------------------------------------------------------------------ #
     # Public entrypoint
@@ -243,9 +242,10 @@ class OmniMetadataTransformer:
         if len(ordered_ids) != len(by_id):
             missing = [m for m in models if m.get("id") and str(m["id"]) not in ordered_ids]
             logger.warning(
-                "model topological sort found a cycle or orphan; "
-                f"falling back to input order for {len(missing)} model(s). "
-                "This should never happen on real Omni data — investigate."
+                "model topological sort found a cycle or orphan; falling back to "
+                "input order for %s model(s). This should never happen on real "
+                "Omni data — investigate.",
+                len(missing),
             )
             # Append the leftovers in input order so we still emit everything.
             for m in missing:
@@ -265,10 +265,11 @@ class OmniMetadataTransformer:
             return False
         if row.get("modelKind") == "SCHEMA":
             return False
-        content_backed = set(document_model_ids or [])
-        if row.get("modelKind") == "WORKBOOK" and model_id not in content_backed:
-            if aggressive_workbook_filter or not row.get("name"):
-                return False
+        # The same rule the client used to skip this model's topics, so a model
+        # is never emitted without the topics the client chose not to fetch.
+        content_backed = {str(i) for i in document_model_ids or []}
+        if is_workbook_without_content(row, content_backed, aggressive_workbook_filter):
+            return False
         # Fails the enum guard? Not emittable.
         return OmniMetadataTransformer._normalize_enum(row.get("modelKind"), _MODEL_KINDS) is not None
 
@@ -293,6 +294,47 @@ class OmniMetadataTransformer:
         return {
             "typeName": type_name,
             "uniqueAttributes": {"qualifiedName": qualified_name},
+        }
+
+    @staticmethod
+    def _ars_table_ref(
+        connector_type: str,
+        connection_qn: str,
+        database: str,
+        schema: str,
+        name: str,
+        fallback_qn: str,
+    ) -> dict[str, Any]:
+        """A warehouse-table input resolved by publish (ARS 2.0), not here.
+
+        Omni's view YAML does not say whether the object is a Table, View or
+        MaterialisedView, so all three may match. `arg_max` prefers a real
+        asset over a placeholder, then the newest, and only live cache rows
+        match, so a deleted asset sharing the name is never picked. On no
+        match the edge is dropped. Names keep the source's case because the
+        lookup compares exactly. The mapped connection is part of the
+        identity, so a table that exists in two connections of the same type
+        links to the one the operator mapped.
+        """
+        return {
+            "typeName": "Table",
+            "attributes": {
+                "name": name,
+                "arsIdentity": {
+                    "components": {
+                        "connectorType": connector_type,
+                        "connectionQualifiedName": connection_qn,
+                        "databaseName": database,
+                        "schemaName": schema,
+                        "name": name,
+                    },
+                    "matchTypeNames": ["Table", "View", "MaterialisedView"],
+                    "lookupResultHandling": "arg_max",
+                    "noMatchAction": "drop",
+                    "fallbackQualifiedName": fallback_qn,
+                    "fallbackTypeName": "Table",
+                },
+            },
         }
 
     @staticmethod
@@ -637,6 +679,7 @@ class OmniMetadataTransformer:
                             "qualifiedName": process_qn,
                             "name": f"{topic_name} -> {doc_label}",
                             "connectorName": "omni",
+                            "connectionQualifiedName": self.connection_qn,
                         },
                         "relationshipAttributes": {
                             "inputs": [self._rel_ref("OmniV01Topic", topic_qn)],
@@ -679,6 +722,11 @@ class OmniMetadataTransformer:
             if not atlan_source_qn:
                 continue
 
+            parts = atlan_source_qn.split("/")
+            connector_type = parts[1] if len(parts) >= 3 else ""
+            if not connector_type:
+                continue
+
             fallback_db = connection_to_database.get(connection_id)
             input_refs: list[dict[str, Any]] = []
             seen_qns: set[str] = set()
@@ -692,21 +740,11 @@ class OmniMetadataTransformer:
                 if table_qn in seen_qns:
                     continue
                 seen_qns.add(table_qn)
-                # Resolve the source's typeName via Atlan's catalog. The old
-                # hard-coded "Table" caused ATLAS-404s on tenants where the
-                # physical object was actually a View or MaterialisedView —
-                # Omni's `.view` YAML doesn't carry the object kind, Atlan's
-                # catalog does. If the resolver returns None (not configured,
-                # not found, lookup errored) we SKIP this source rather than
-                # guess, so a dangling ref never reaches publish.
-                type_name = (
-                    self.source_type_resolver.resolve_type(table_qn)
-                    if self.source_type_resolver is not None
-                    else None
+                input_refs.append(
+                    self._ars_table_ref(
+                        connector_type, atlan_source_qn, catalog, schema, table_name, table_qn
+                    )
                 )
-                if not type_name:
-                    continue
-                input_refs.append(self._rel_ref(type_name, table_qn))
 
             if not input_refs:
                 continue
@@ -725,6 +763,12 @@ class OmniMetadataTransformer:
                 continue
             seen_process_qns.add(process_qn)
             topic_label = row.get("label") or topic_name
+            # Inputs and outputs sit on `attributes`, not
+            # `relationshipAttributes`: publish's resolver patches resolved
+            # refs into `attributes.inputs` and does not touch the other
+            # location, where unresolved ARS refs would reach Atlas and be
+            # rejected. With the default `arsNoNestedMatchAction` ("drop"), a
+            # Process whose every input misses is dropped, as before.
             entities.append(
                 {
                     "typeName": "Process",
@@ -732,8 +776,7 @@ class OmniMetadataTransformer:
                         "qualifiedName": process_qn,
                         "name": f"sources -> {topic_label}",
                         "connectorName": "omni",
-                    },
-                    "relationshipAttributes": {
+                        "connectionQualifiedName": self.connection_qn,
                         "inputs": input_refs,
                         "outputs": [self._rel_ref("OmniV01Topic", topic_qn)],
                     },

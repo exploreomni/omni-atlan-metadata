@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,11 +9,13 @@ import hashlib
 import random
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import httpx
 import yaml
 from application_sdk.observability.logger_adaptor import get_logger
+
+from app.model_filter import is_workbook_without_content
 
 logger = get_logger(__name__)
 
@@ -30,8 +33,8 @@ OMNI_MAX_PAGE_SIZE = 100
 # request budget re-trying a fixed set of 585 forbidden models three times
 # each. Rule: a 403 gets ONE re-check after a short pause (long enough for a
 # burst to drain); a second 403 is forbidden for that path. Whether the run
-# as a whole is really rate-limited (or holding a bad token) is judged on
-# the model pass, not per request: see `_FORBIDDEN_ABORT_RATIO`.
+# as a whole is refused is judged once, after the model pass: see the
+# every-model-forbidden check in `fetch_snapshot`.
 _FORBIDDEN_RECHECK_SECONDS = 5.0
 _FORBIDDEN_RECHECK_JITTER_SECONDS = 2.0
 _FORBIDDEN_BODY_SNIPPET_CHARS = 200
@@ -40,11 +43,25 @@ _FORBIDDEN_BODY_SNIPPET_CHARS = 200
 # saying the token does not have access to this specific resource — not a
 # burst. Those never clear on retry, so we skip the recheck. One measured
 # large-tenant run burned ~3.1h re-checking 2,800 confirmed per-model perms
-# denials at 30 req/min before the 30% rule aborted. Match is substring, not
+# denials at 30 req/min. Match is substring, not
 # exact-equals, so a minor message tweak doesn't suddenly re-add the recheck.
 _FORBIDDEN_PERMANENT_BODY_MARKERS = (
     "you do not have permission",
 )
+
+
+def _verify_ssl_from(value: Any) -> bool:
+    """TLS verification is on unless the credential explicitly turns it off.
+
+    Credential extras arrive as strings, and ``bool("false")`` is True while
+    ``bool("")`` is False, so a plain ``bool()`` gets both cases backwards.
+    """
+    if value is None or isinstance(value, bool):
+        return value is not False
+    text = str(value).strip().lower()
+    if text in ("", "null", "none"):
+        return True
+    return text not in ("false", "0", "no", "off")
 
 
 class _RateLimiter:
@@ -157,12 +174,15 @@ class OmniForbiddenError(NonRetryableOmniApiError):
     """A 403 that survived one re-check: the token cannot read this path.
 
     Raised by `_get_json` on the second 403 for a request. `body` carries a
-    truncated response body for the operator's log line.
+    truncated response body for the operator's log line. `permanent` is true
+    when the body is Omni's own "no permission" message; otherwise the 403 may
+    still be a burst refusal that a later attempt would not get.
     """
 
-    def __init__(self, message: str, body: str = ""):
+    def __init__(self, message: str, body: str = "", permanent: bool = False):
         super().__init__(message, status_code=403, retryable=False)
         self.body = body
+        self.permanent = permanent
 
 
 # Per-run tallies of silently-swallowed errors, grouped by blast radius.
@@ -201,6 +221,9 @@ _STATS_CATEGORIES = (
     "topic_detail_404_keys_cached",
     "topic_detail_probe_b_skipped",
     "topic_unresolved_views",
+    # distinct view names withheld because two .view files with different
+    # bodies claimed them (see `_views_from_payload`)
+    "ambiguous_view_names",
     # yaml.safe_load calls skipped because an identical byte-for-byte file
     # was already parsed this run. On a tenant where every workbook carries
     # byte-identical copies of its shared model's .topic / .view files
@@ -209,25 +232,23 @@ _STATS_CATEGORIES = (
     "yaml_parse_cache_hits",
 )
 
-# If more than this share of the models attempted in the model pass answered
-# 403 even after a re-check, the 403s are not per-model permissions: the run
-# is being rate-limited (Omni answers bursts with 403) or the token is bad.
-# Abort like `_MODEL_YAML_FAILURE_ABORT_THRESHOLD` does, rather than publish a
-# crawl missing a third of its models. Judged only once a minimum sample of
-# models has been attempted, so a small org with a few forbidden models is
-# not mistaken for a token problem.
-_FORBIDDEN_ABORT_RATIO = 0.30
-_FORBIDDEN_ABORT_MIN_MODELS = 50
-
 # If more than this fraction of model-YAML fetches fail, abort after the
 # model pass — before we spend three hours on a run whose topic side will
-# be inconsistent anyway. Checked in fetch_snapshot with maximum_attempts=1
-# in mind: a late abort costs a full re-crawl.
+# be inconsistent anyway. Checked in fetch_snapshot right after the model
+# pass, so a failing attempt stops before the long document pass.
 _MODEL_YAML_FAILURE_ABORT_THRESHOLD = 0.20
 # Above this share of failed document-detail fetches, document_model_ids is
 # too incomplete to safely delete workbooks, so the aggressive filter is
 # degraded for the run. Below it, the odd transient failure is tolerated.
 _DOCUMENT_DETAIL_DEGRADE_THRESHOLD = 0.02
+
+# Publish deletes what a run does not return, so a fetch that failed for a
+# reason that may clear (a 5xx, a timeout, a burst 403) and was swallowed
+# becomes a deleted asset on the next run. Failures that will repeat (a 404, a
+# permanent 403, an unparseable payload) are tolerated: re-fetching cannot
+# change them. These categories are judged against `max_transient_failure_rate`.
+TRANSIENT_FAILURE_RATE = 0.02
+_TRANSIENT_CATEGORIES = ("model_yaml", "override_probe", "topic_detail", "document_detail")
 
 
 def _resolve_view(
@@ -272,6 +293,7 @@ class ClientClass:
         self._abort: threading.Event | None = None
         # Per-run failure tallies. Reset at fetch_snapshot start.
         self._failures: dict[str, int] = {k: 0 for k in _FAILURE_CATEGORIES}
+        self._transient: dict[str, int] = {k: 0 for k in _TRANSIENT_CATEGORIES}
         # Topic detail is a property of the OWNING model, not of each workbook
         # that inherits it, so it is fetched once per (owning model, topic) and
         # reused. Without this, every workbook re-fetches the same shared topic:
@@ -301,8 +323,15 @@ class ClientClass:
         self._stats: dict[str, int] = {k: 0 for k in _STATS_CATEGORIES}
         # (owner, topic, unresolved view names) already warned about this run.
         self._unresolved_views_logged: set[tuple[Any, ...]] = set()
+        # View names already reported as ambiguous this run.
+        self._ambiguous_views_logged: set[str] = set()
         # Model ids whose YAML the token cannot read (confirmed 403).
         self._forbidden_model_ids: list[str] = []
+        # (modelKind, connectionId) of each forbidden model, for the end-of-pass
+        # summary that tells an operator which part of the org the token misses.
+        self._forbidden_model_scopes: list[tuple[str, str]] = []
+        # How many of those 403s carried Omni's own "no permission" message.
+        self._forbidden_permanent = 0
         # sha1(file content) -> parsed yaml. On tenants where workbooks carry
         # byte-identical copies of their shared model's .topic / .view files,
         # yaml.safe_load dominated the model pass (one measured run: 390k
@@ -312,6 +341,10 @@ class ClientClass:
         # re-raise and swallow repeatedly on identical junk.
         self._yaml_parse_cache: dict[str, Any] = {}
         self._yaml_parse_cache_lock = threading.Lock()
+        # The failures the model being crawled on this thread has caused, so
+        # each finished model can be reported with its own share of the run's
+        # tallies (see `_crawl_model`). Unset outside the model pass.
+        self._model_tally = threading.local()
         if credentials:
             self.load_credentials(credentials)
 
@@ -347,7 +380,9 @@ class ClientClass:
             self._yaml_parse_cache[key] = parsed
         return parsed
 
-    def _swallow(self, category: str, context: str, exc: BaseException) -> None:
+    def _swallow(
+        self, category: str, context: str, exc: BaseException, *, final: bool = False
+    ) -> None:
         """Record + log a silently-caught error so it isn't invisible.
 
         The bare `except Exception: return {}` pattern was correct in intent
@@ -357,7 +392,89 @@ class ClientClass:
         just makes the swallow observable.
         """
         self._failures[category] = self._failures.get(category, 0) + 1
-        logger.warning(f"omni fetch failure ({category}) {context}: {exc!r}")
+        self._tally_for_model(category)
+        # Only a failure another attempt could fix makes the model's crawl
+        # incomplete. A non-retryable Omni answer (a 404 for a topic Omni
+        # cannot compile, a 400, a permanent 403) and a payload that failed
+        # to parse would fail the same way again, so re-crawling the model
+        # on every attempt would only spend the time resume saves.
+        repeats = final or (
+            isinstance(exc, NonRetryableOmniApiError)
+            and not (isinstance(exc, OmniForbiddenError) and not exc.permanent)
+        )
+        if not repeats:
+            self._mark_model_incomplete()
+            if category in self._transient:
+                self._transient[category] += 1
+        logger.warning("omni fetch failure (%s) %s: %r", category, context, exc)
+
+    def _check_transient_failures(
+        self, max_rate: float, totals: Mapping[str, int]
+    ) -> None:
+        """Fail the crawl when too many fetches failed for a reason a retry
+        could fix. The caller's retry resumes from the checkpoint, so only the
+        incomplete models are fetched again."""
+        for category, total in totals.items():
+            failed = self._transient.get(category, 0)
+            if failed and failed / max(total, 1) > max_rate:
+                raise OmniApiError(
+                    f"{category} fetch failed transiently for {failed}/{total} "
+                    f"({failed / max(total, 1):.1%} > {max_rate:.1%}). Failing the "
+                    f"attempt rather than publishing a crawl that would delete "
+                    f"the assets behind them.",
+                    retryable=True,
+                )
+
+    def _tally_for_model(self, category: str) -> None:
+        counts = getattr(self._model_tally, "failures", None)
+        if counts is not None:
+            counts[category] = counts.get(category, 0) + 1
+
+    def _mark_model_incomplete(self) -> None:
+        """Note that the model being crawled on this thread lost something a
+        later attempt could still fetch, so a resume must crawl it again."""
+        if getattr(self._model_tally, "failures", None) is not None:
+            self._model_tally.complete = False
+
+    def _crawl_model(self, model: dict[str, Any]) -> dict[str, Any]:
+        """Crawl one model and report it with the failures it caused.
+
+        The report is what a checkpoint saves and a resumed attempt replays
+        (see `fetch_snapshot`'s `resume`), so it must carry exactly this
+        model's share of the run's tallies. A pool thread runs one model at a
+        time, so thread-local counts are this model's alone.
+        """
+        self._model_tally.failures = {}
+        self._model_tally.forbidden = None
+        self._model_tally.complete = True
+        try:
+            topics = self._fetch_topics_for_model(model)
+            return {
+                "model_id": str(model.get("id") or ""),
+                "topics": topics,
+                "failures": dict(self._model_tally.failures),
+                "forbidden": self._model_tally.forbidden,
+                # Only a complete model is restored on resume: one that lost
+                # data to a failure a retry could fix is crawled again.
+                "complete": self._model_tally.complete,
+            }
+        finally:
+            self._model_tally.failures = None
+            self._model_tally.forbidden = None
+            self._model_tally.complete = True
+
+    def _replay_finished_model(self, report: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Restore a model finished by an earlier attempt: its tallies, its
+        forbidden-model entry, and its topics."""
+        for category, count in (report.get("failures") or {}).items():
+            self._failures[category] = self._failures.get(category, 0) + int(count)
+        forbidden = report.get("forbidden")
+        if forbidden:
+            # Only complete reports are replayed, so this 403 was permanent.
+            self._forbidden_permanent += 1
+            self._forbidden_model_ids.append(str(report["model_id"]))
+            self._forbidden_model_scopes.append((str(forbidden[0]), str(forbidden[1])))
+        return list(report.get("topics") or [])
 
     def load_credentials(self, credentials: dict[str, Any]) -> None:
         # Accept both credential shapes:
@@ -384,8 +501,11 @@ class ClientClass:
                 "'https://your-org.omniapp.co/api'."
             )
 
-        verify_ssl = bool(credentials.get("verify_ssl", True))
-        timeout_seconds = int(credentials.get("timeout_seconds", 30))
+        verify_ssl = _verify_ssl_from(credentials.get("verify_ssl"))
+        raw_timeout = credentials.get("timeout_seconds")
+        timeout_seconds = (
+            30 if raw_timeout in (None, "", "null", "None") else int(raw_timeout)
+        )
 
         # Swap in the process-wide per-host limiter now that the base URL is
         # known. All concurrent activities against the same tenant share one
@@ -481,13 +601,12 @@ class ClientClass:
             #   - "You do not have permission" / other known-permanent markers
             #     -> skip the recheck, raise OmniForbiddenError immediately.
             #     That is per-model permissions, which no retry fixes. One run
-            #     burned ~3.1h re-checking 2,800 of these before the abort
-            #     rule fired.
+            #     burned ~3.1h re-checking 2,800 of these.
             #   - anything else (incl. "Invalid bearer token") -> one recheck
             #     after 5-7s, exactly as before, so a genuine burst still
             #     recovers.
-            # The RUN-level judgement (whole model pass is forbidden) is kept
-            # at `_FORBIDDEN_ABORT_MIN_MODELS`, see below.
+            # The run-level judgement (every model forbidden) is made once,
+            # after the model pass, in `fetch_snapshot`.
             if status == 403:
                 body = (response.text or "")[:_FORBIDDEN_BODY_SNIPPET_CHARS]
                 body_lower = body.lower()
@@ -499,6 +618,7 @@ class ClientClass:
                     raise OmniForbiddenError(
                         f"GET {path} forbidden (403). body={body!r}",
                         body=body,
+                        permanent=True,
                     )
                 if not forbidden_rechecked:
                     forbidden_rechecked = True
@@ -506,9 +626,10 @@ class ClientClass:
                         0.0, _FORBIDDEN_RECHECK_JITTER_SECONDS
                     )
                     logger.info(
-                        f"Omni 403 for {path} (body not a known-permanent "
-                        f"marker); re-checking once in {delay:.1f}s before "
-                        f"treating it as forbidden."
+                        "Omni 403 for %s (body not a known-permanent marker); re-checking "
+                        "once in %.1fs before treating it as forbidden.",
+                        path,
+                        delay
                     )
                     time.sleep(delay)
                     continue
@@ -532,9 +653,13 @@ class ClientClass:
                     except ValueError:
                         delay = (2**attempt) + random.uniform(0.0, 0.5)
                     logger.warning(
-                        f"Omni rate limit hit for {path}. Retrying in {delay:.2f}s "
-                        f"(attempt {attempt + 1}/{max_rate_limit_retries}, "
-                        f"retry_after={retry_after!r})."
+                        "Omni rate limit hit for %s. Retrying in %.2fs (attempt %s/%s, "
+                        "retry_after=%r).",
+                        path,
+                        delay,
+                        attempt + 1,
+                        max_rate_limit_retries,
+                        retry_after
                     )
                     time.sleep(delay)
                     attempt += 1
@@ -636,9 +761,11 @@ class ClientClass:
                 if exc.status_code != 400 or effective_page_size <= 1:
                     raise
                 effective_page_size = max(1, effective_page_size // 2)
+                # conformance: ignore[L004] an expected 400 handled by halving the page; the message carries the cause
                 logger.warning(
-                    f"Listing call rejected pageSize; halving to "
-                    f"{effective_page_size} and retrying ({exc})."
+                    "Listing call rejected pageSize; halving to %s and retrying (%s).",
+                    effective_page_size,
+                    exc
                 )
                 continue
             records, cursor = self._paginate(response)
@@ -757,7 +884,11 @@ class ClientClass:
         # The combined-mode payload already contains this model's `.view` files
         # alongside its `.topic` files, so every field the transformer consumes
         # can be derived locally instead of costing one HTTP call per topic.
-        views = self._views_from_payload(files, parse=self._parse_yaml_cached)
+        ambiguous_views: dict[str, set[str]] = {}
+        views = self._views_from_payload(
+            files, parse=self._parse_yaml_cached, ambiguous=ambiguous_views
+        )
+        self._note_ambiguous_views(ambiguous_views, model_id)
         # Aliases ride in the same payload, so resolve them locally rather than
         # falling back to the topic API for every aliased join.
         view_aliases = self._view_aliases_from_payload(files, parse=self._parse_yaml_cached)
@@ -878,11 +1009,28 @@ class ClientClass:
             return self.get_model_yaml(model_id, mode="combined")
         except OmniForbiddenError as exc:
             self._failures["model_yaml_forbidden"] += 1
+            self._tally_for_model("model_yaml_forbidden")
             self._forbidden_model_ids.append(str(model_id))
+            model = (getattr(self, "_model_lookup", None) or {}).get(str(model_id)) or {}
+            kind = str(model.get("modelKind") or "UNKNOWN")
+            connection_id = str(model.get("connectionId") or "UNKNOWN")
+            self._forbidden_model_scopes.append((kind, connection_id))
+            self._model_tally.forbidden = [kind, connection_id]
+            if exc.permanent:
+                self._forbidden_permanent += 1
+            else:
+                self._mark_model_incomplete()
+            # conformance: ignore[L004] an expected per-model 403; a traceback per model floods the log on orgs with thousands of them
             logger.warning(
-                f"omni model YAML forbidden (model_id={model_id}): 403 again on "
-                f"re-check; skipping this model's topics. Not counted toward the "
-                f"model-YAML abort threshold. body={exc.body!r}"
+                "omni model YAML forbidden (model_id=%s name=%r modelKind=%s "
+                "connectionId=%s baseModelId=%s): skipping this model's topics. "
+                "Not counted toward the model-YAML abort threshold. body=%r",
+                model_id,
+                model.get("name"),
+                kind,
+                connection_id,
+                model.get("baseModelId"),
+                exc.body,
             )
             return None
         except Exception as exc:
@@ -926,9 +1074,12 @@ class ClientClass:
             try:
                 payload = self.get_model_yaml(owner_id, mode="combined")
             except Exception as exc:
+                # conformance: ignore[L004] an expected fallback to the per-model probe; the message carries the cause
                 logger.warning(
-                    f"omni owner YAML not readable for topic-hash comparison "
-                    f"(owner_model_id={owner_id}): {exc!r}; keeping per-model probe."
+                    "omni owner YAML not readable for topic-hash comparison "
+                    "(owner_model_id=%s): %r; keeping per-model probe.",
+                    owner_id,
+                    exc
                 )
                 self._record_shared_topic_hashes(owner_id, {})
                 return None
@@ -1028,6 +1179,7 @@ class ClientClass:
     def _views_from_payload(
         files: dict[str, Any],
         parse: Any = None,
+        ambiguous: dict[str, set[str]] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Parse the `.view` files carried in a combined-mode YAML payload.
 
@@ -1059,17 +1211,39 @@ class ClientClass:
         required topic parameter, so it fired on effectively every topic. One
         measured crawl fell back for 20,692 of 20,693 topics.
 
-        Registration is additive — an org that references views bare is
-        unaffected.
+        A shorter form can be claimed by more than one file: the schema-only
+        `analytics__orders` by both `PROD.ANALYTICS/orders.view` and
+        `DEV.ANALYTICS/orders.view`, or the bare stem `orders` by any two
+        directories. When the claimants' bodies differ, the form is withheld
+        rather than given to whichever file came first. A topic that references
+        it then falls through to the topic API, which is slower but resolves
+        the right view; the first-come answer would have put the wrong
+        catalog and schema on the topic and its lineage. The fully qualified
+        forms stay unique and keep resolving locally. Identical bodies resolve
+        to the same fields either way, so they are not withheld.
+
+        `ambiguous`, when given, receives each withheld form and the files that
+        claimed it.
         """
         views: dict[str, dict[str, Any]] = {}
+        claimed_by: dict[str, str] = {}
+        withheld: dict[str, set[str]] = {} if ambiguous is None else ambiguous
 
-        def _register(key: Any, parsed: dict[str, Any]) -> None:
+        def _register(key: Any, parsed: dict[str, Any], file_name: str) -> None:
             if not key:
                 return
             text = str(key)
-            views.setdefault(text, parsed)
-            views.setdefault(text.lower(), parsed)
+            for form in {text, text.lower()}:
+                if form in withheld:
+                    withheld[form].add(file_name)
+                    continue
+                existing = views.get(form)
+                if existing is None:
+                    views[form] = parsed
+                    claimed_by[form] = file_name
+                elif existing is not parsed and existing != parsed:
+                    withheld[form] = {claimed_by.pop(form), file_name}
+                    del views[form]
 
         for file_name, file_content in files.items():
             if not file_name.endswith(".view"):
@@ -1104,11 +1278,11 @@ class ClientClass:
                 # the trailing segment alone, for orgs that namespace by schema only
                 prefixes.add(directory.rsplit(".", 1)[-1])
 
-            _register(parsed.get("name"), parsed)
+            _register(parsed.get("name"), parsed, file_name)
             for st in stems:
-                _register(st, parsed)
+                _register(st, parsed, file_name)
                 for pref in prefixes:
-                    _register(f"{pref}__{st}", parsed)
+                    _register(f"{pref}__{st}", parsed, file_name)
         return views
 
     @staticmethod
@@ -1265,6 +1439,27 @@ class ClientClass:
             "viewSources": view_sources,
         }
 
+    def _note_ambiguous_views(
+        self, ambiguous: Mapping[str, set[str]], model_id: Any
+    ) -> None:
+        """Count and WARN about view names withheld as ambiguous, once per name
+        per run. Inheriting workbooks carry the same files, so a per-model count
+        would multiply one collision by the number of workbooks."""
+        if not ambiguous:
+            return
+        with self._topic_detail_cache_lock:
+            new = sorted(set(ambiguous) - self._ambiguous_views_logged)
+            self._ambiguous_views_logged.update(new)
+            self._stats["ambiguous_view_names"] += len(new)
+        for name in new:
+            logger.warning(
+                "view name %r is claimed by different .view files %s (model %s); "
+                "topics that reference it fall back to the topic API.",
+                name,
+                sorted(ambiguous[name]),
+                model_id,
+            )
+
     def _warn_unresolved(
         self,
         context: str,
@@ -1282,8 +1477,10 @@ class ClientClass:
                 self._unresolved_views_logged.add(key)
                 self._stats["topic_unresolved_views"] += 1
         logger.warning(
-            f"topic detail not derivable locally {context}: unresolved view(s) "
-            f"{list(unresolved)}; falling back to the topic API."
+            "topic detail not derivable locally %s: unresolved view(s) %s; "
+            "falling back to the topic API.",
+            context,
+            list(unresolved)
         )
 
     def _fetch_topic_detail_cached(
@@ -1402,6 +1599,7 @@ class ClientClass:
                 "topic_detail",
                 f"model_id={model_id} topic={topic_name} (parse)",
                 exc,
+                final=True,
             )
             return {}
 
@@ -1415,7 +1613,16 @@ class ClientClass:
         all presentations so the dashboard can be linked to the topics it uses.
         """
         identifier = doc.get("identifier")
+        # A document that yields no model id leaves the content set short just
+        # as a failed fetch does, so it counts toward the same degrade
+        # threshold. Neither case would change on a retry.
         if not identifier:
+            self._swallow(
+                "document_detail",
+                f"name={doc.get('name')!r}",
+                ValueError("listed document has no identifier"),
+                final=True,
+            )
             return {}
         try:
             detail = self.get_document(identifier)
@@ -1441,6 +1648,13 @@ class ClientClass:
 
         try:
             doc_model_id = detail.get("modelId")
+            if not doc_model_id:
+                self._swallow(
+                    "document_detail",
+                    f"identifier={identifier}",
+                    ValueError("document detail has no modelId"),
+                    final=True,
+                )
 
             tile_topics: list[dict[str, Any]] = []
             seen: set[tuple[str, str]] = set()
@@ -1484,21 +1698,10 @@ class ClientClass:
         Apps and saved workbooks both surface through `/v1/documents` (confirmed
         with the customer), so `document_model_ids` is the complete content
         set — a workbook model absent from it is an ephemeral session Omni
-        auto-creates when a user opens a workbook. On a large tenant these
-        outnumber real workbooks by roughly two orders of magnitude.
-
-        `aggressive` is the config-flag escape hatch. When True (default),
-        catches every content-less workbook, named or not. When False, only
-        UNNAMED ones — the pre-fix v0.3.0 behaviour, kept for the rare tenant
-        whose named workbooks legitimately aren't in the document set.
+        auto-creates when a user opens a workbook. The rule itself lives in
+        `app.model_filter`, shared with the transformer's emit gate.
         """
-        if str(model.get("modelKind") or "").upper() != "WORKBOOK":
-            return False
-        if str(model.get("id") or "") in document_model_ids:
-            return False
-        if not aggressive and model.get("name"):
-            return False
-        return True
+        return is_workbook_without_content(model, document_model_ids, aggressive)
 
     def fetch_snapshot(
         self,
@@ -1508,13 +1711,30 @@ class ClientClass:
         model_kinds: Sequence[str] | None = None,
         crawl_only_content_backed_workbooks: bool = True,
         abort: threading.Event | None = None,
+        resume: Mapping[str, Mapping[str, Any]] | None = None,
+        on_model_done: Callable[[dict[str, Any]], None] | None = None,
+        max_transient_failure_rate: float = TRANSIENT_FAILURE_RATE,
     ) -> dict[str, Any]:
+        """Crawl the org into a snapshot for the transformer.
+
+        Fails the crawl (retryable) when more than `max_transient_failure_rate`
+        of the fetches in a category failed for a reason a retry could fix; see
+        `_check_transient_failures`. Pass 0 to tolerate none.
+
+        `on_model_done` receives each model's report as it finishes, for the
+        caller to checkpoint. `resume` takes those reports back from an earlier
+        attempt: those models are restored rather than fetched, except a model
+        whose YAML fetch failed, which a retry may now succeed on. Listings and
+        document details are always fetched fresh, so a model deleted since
+        the earlier attempt is not restored.
+        """
         # Cap rather than reject: an operator page_size of 500 would otherwise
         # 400 on every listing call.
         page_size = min(int(page_size or 50), OMNI_MAX_PAGE_SIZE)
         self._abort = abort
         # Reset per-run failure counters.
         self._failures = {k: 0 for k in _FAILURE_CATEGORIES}
+        self._transient = {k: 0 for k in _TRANSIENT_CATEGORIES}
         self._stats = {k: 0 for k in _STATS_CATEGORIES}
         self._topic_detail_cache = {}
         self._topic_detail_not_found = set()
@@ -1522,10 +1742,13 @@ class ClientClass:
         self._shared_yaml_locks = {}
         self._prefetched_yaml = {}
         self._unresolved_views_logged = set()
+        self._ambiguous_views_logged = set()
         self._forbidden_model_ids = []
+        self._forbidden_model_scopes = []
+        self._forbidden_permanent = 0
         self._yaml_parse_cache = {}
         connections = self.list_connections()
-        logger.info(f"fetch_snapshot: {len(connections)} connections")
+        logger.info("fetch_snapshot: %s connections", len(connections))
 
         if model_kinds:
             models = []
@@ -1541,7 +1764,7 @@ class ClientClass:
                     models.append(row)
         else:
             models = self._collect_paginated(self.list_models, page_size, max_pages)
-        logger.info(f"fetch_snapshot: {len(models)} models listed")
+        logger.info("fetch_snapshot: %s models listed", len(models))
 
         # Populate the per-run lookup used by _walk_to_shared_owner to climb
         # the baseModelId chain from an inherited topic to its true SHARED
@@ -1550,10 +1773,10 @@ class ClientClass:
         self._model_lookup = {str(m["id"]): m for m in models if m.get("id")}
 
         folders = self._collect_paginated(self.list_folders, page_size, max_pages)
-        logger.info(f"fetch_snapshot: {len(folders)} folders listed")
+        logger.info("fetch_snapshot: %s folders listed", len(folders))
 
         documents = self._collect_paginated(self.list_documents, page_size, max_pages)
-        logger.info(f"fetch_snapshot: {len(documents)} documents listed")
+        logger.info("fetch_snapshot: %s documents listed", len(documents))
 
         # Document details run FIRST: they name the models a dashboard tile
         # actually reads, which is what lets us skip the YAML fan-out for every
@@ -1569,7 +1792,8 @@ class ClientClass:
             for future in as_completed(doc_futures):
                 doc = doc_futures[future]
                 detail = future.result()
-                model_id = detail.get("modelId")
+                # As a string, the form the workbook filter compares ids in.
+                model_id = str(detail.get("modelId") or "")
                 if model_id and model_id not in _seen_model_ids:
                     _seen_model_ids.add(model_id)
                     document_model_ids.append(model_id)
@@ -1577,8 +1801,12 @@ class ClientClass:
                 done_docs += 1
                 if done_docs % 10 == 0 or done_docs == total_docs:
                     logger.info(
-                        f"fetch_snapshot progress: docs {done_docs}/{total_docs}"
+                        "fetch_snapshot progress: docs %s/%s", done_docs, total_docs
                     )
+
+        self._check_transient_failures(
+            max_transient_failure_rate, {"document_detail": len(documents)}
+        )
 
         # Drop content-less workbook models before the YAML fan-out. Every
         # model still lands in `models` (so `model_to_connection` and the
@@ -1609,19 +1837,22 @@ class ClientClass:
             and crawl_only_content_backed_workbooks
         ):
             logger.warning(
-                f"document-detail fetch failed for {doc_failures}/{len(documents)} "
-                f"documents (not counting {doc_not_found} 404s, which are "
-                f"stale listings rather than fetch failures); document_model_ids "
-                f"is incomplete. Degrading crawl_only_content_backed_workbooks "
-                f"to False for this run so named workbooks are not dropped on "
-                f"incomplete evidence."
+                "document-detail fetch failed for %s/%s documents (not counting "
+                "%s 404s, which are stale listings rather than fetch failures); "
+                "document_model_ids is incomplete. Degrading "
+                "crawl_only_content_backed_workbooks to False for this run so "
+                "named workbooks are not dropped on incomplete evidence.",
+                doc_failures,
+                len(documents),
+                doc_not_found,
             )
             crawl_only_content_backed_workbooks = False
         elif doc_not_found:
             logger.info(
-                f"document-detail returned 404 for {doc_not_found}/{len(documents)} "
-                f"documents (stale index, not counted toward the degrade "
-                f"threshold); filter stays on."
+                "document-detail returned 404 for %s/%s documents (stale index, "
+                "not counted toward the degrade threshold); filter stays on.",
+                doc_not_found,
+                len(documents),
             )
 
         topic_models = [
@@ -1631,8 +1862,11 @@ class ClientClass:
             )
         ]
         logger.info(
-            f"fetch_snapshot: fetching topics for {len(topic_models)}/{len(models)} "
-            f"models ({len(models) - len(topic_models)} content-less workbooks skipped)"
+            "fetch_snapshot: fetching topics for %s/%s models (%s "
+            "content-less workbooks skipped)",
+            len(topic_models),
+            len(models),
+            len(models) - len(topic_models)
         )
 
         # SHARED models first (stable: relative order otherwise unchanged), so
@@ -1643,15 +1877,29 @@ class ClientClass:
         )
 
         topics: list[dict[str, Any]] = []
+        finished = resume or {}
+        to_crawl: list[dict[str, Any]] = []
+        for m in topic_models:
+            report = finished.get(str(m.get("id") or ""))
+            if report is not None and report.get("complete"):
+                topics.extend(self._replay_finished_model(report))
+            else:
+                to_crawl.append(m)
+        total_models = len(topic_models)
+        done_models = total_models - len(to_crawl)
+        if done_models:
+            logger.info(
+                "fetch_snapshot: %s/%s models restored from the checkpoint",
+                done_models,
+                total_models,
+            )
         with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
-            model_futures = {
-                executor.submit(self._fetch_topics_for_model, m): m
-                for m in topic_models
-            }
-            total_models = len(model_futures)
-            done_models = 0
+            model_futures = [executor.submit(self._crawl_model, m) for m in to_crawl]
             for future in as_completed(model_futures):
-                topics.extend(future.result())
+                report = future.result()
+                topics.extend(report["topics"])
+                if on_model_done is not None:
+                    on_model_done(report)
                 done_models += 1
                 if done_models % 5 == 0 or done_models == total_models:
                     # Failure tallies ride the progress line. The end-of-pass
@@ -1659,29 +1907,33 @@ class ClientClass:
                     # by a run that times out mid-pass — which is exactly the
                     # run whose failure counts you need.
                     logger.info(
-                        f"fetch_snapshot progress: models {done_models}/{total_models}, "
-                        f"topics_so_far={len(topics)}, "
-                        f"topic_detail_cached={len(self._topic_detail_cache)}, "
-                        f"topic_detail_404_keys_cached="
-                        f"{self._stats['topic_detail_404_keys_cached']}, "
-                        f"topic_detail_probe_b_skipped="
-                        f"{self._stats['topic_detail_probe_b_skipped']}, "
-                        f"topic_unresolved_views="
-                        f"{self._stats['topic_unresolved_views']}, "
-                        f"failures={{"
-                        f"model_yaml={self._failures['model_yaml']}, "
-                        f"model_yaml_forbidden={self._failures['model_yaml_forbidden']}, "
-                        f"topic_detail={self._failures['topic_detail']}, "
-                        f"document_detail={self._failures['document_detail']}, "
-                        f"document_detail_not_found={self._failures['document_detail_not_found']}}}"
+                        "fetch_snapshot progress: models %s/%s, topics_so_far=%s, "
+                        "topic_detail_cached=%s, topic_detail_404_keys_cached=%s, "
+                        "topic_detail_probe_b_skipped=%s, topic_unresolved_views=%s, "
+                        "ambiguous_view_names=%s, "
+                        "failures=(model_yaml=%s, model_yaml_forbidden=%s, "
+                        "topic_detail=%s, document_detail=%s, "
+                        "document_detail_not_found=%s)",
+                        done_models,
+                        total_models,
+                        len(topics),
+                        len(self._topic_detail_cache),
+                        self._stats['topic_detail_404_keys_cached'],
+                        self._stats['topic_detail_probe_b_skipped'],
+                        self._stats['topic_unresolved_views'],
+                        self._stats['ambiguous_view_names'],
+                        self._failures['model_yaml'],
+                        self._failures['model_yaml_forbidden'],
+                        self._failures['topic_detail'],
+                        self._failures['document_detail'],
+                        self._failures['document_detail_not_found'],
                     )
 
         # Threshold check: abort BEFORE the transformer runs if the model pass
         # lost too much. Prior behaviour was to swallow every failure silently
         # and report success — the 29-minute run that lost 88% of its topics
         # was the sentinel case. Checked here rather than at the end of
-        # fetch_snapshot because with maximum_attempts=1 (see workflow.py) a
-        # late abort costs a full three-hour re-crawl.
+        # fetch_snapshot so a failing attempt stops before the document pass.
         model_failures = self._failures.get("model_yaml", 0)
         if total_models > 0:
             failure_rate = model_failures / total_models
@@ -1693,44 +1945,65 @@ class ClientClass:
                     f"transform to avoid publishing a partial crawl.",
                     retryable=True,
                 )
-        logger.info(
-            f"fetch_snapshot failures: "
-            f"model_yaml={self._failures['model_yaml']}/{total_models} "
-            f"model_yaml_forbidden={self._failures['model_yaml_forbidden']} "
-            f"override_probe={self._failures['override_probe']} "
-            f"topic_detail={self._failures['topic_detail']} "
-            f"document_detail={self._failures['document_detail']}/{len(documents)} "
-            f"document_detail_not_found="
-            f"{self._failures['document_detail_not_found']}/{len(documents)} "
-            f"stats: "
-            f"topic_detail_404_keys_cached={self._stats['topic_detail_404_keys_cached']} "
-            f"topic_detail_probe_b_skipped="
-            f"{self._stats['topic_detail_probe_b_skipped']} "
-            f"topic_unresolved_views={self._stats['topic_unresolved_views']}"
+        topic_fetches = len(topics) + self._transient["topic_detail"]
+        self._check_transient_failures(
+            max_transient_failure_rate,
+            {
+                "model_yaml": total_models,
+                "override_probe": total_models,
+                "topic_detail": topic_fetches,
+            },
         )
-        # Now that 403 "You do not have permission" skips the recheck and the
-        # per-model permissions path is understood (CCI has 2,800 of 6,163
-        # models the token legitimately cannot read), the 30% abort rule is
-        # relaxed: partial-permission crawls complete, and the only remaining
-        # safety net is "every model forbidden" — a small estate whose token
-        # can read NOTHING still must not complete with zero topics and
-        # report success. Atlan's 2026-10-18 feedback asked to remove the
-        # ratio outright; we keep the all-forbidden check as insurance.
+        logger.info(
+            "fetch_snapshot failures: model_yaml=%s/%s "
+            "model_yaml_forbidden=%s override_probe=%s topic_detail=%s "
+            "document_detail=%s/%s document_detail_not_found=%s/%s "
+            "stats: topic_detail_404_keys_cached=%s "
+            "topic_detail_probe_b_skipped=%s topic_unresolved_views=%s "
+            "ambiguous_view_names=%s",
+            self._failures['model_yaml'],
+            total_models,
+            self._failures['model_yaml_forbidden'],
+            self._failures['override_probe'],
+            self._failures['topic_detail'],
+            self._failures['document_detail'],
+            len(documents),
+            self._failures['document_detail_not_found'],
+            len(documents),
+            self._stats['topic_detail_404_keys_cached'],
+            self._stats['topic_detail_probe_b_skipped'],
+            self._stats['topic_unresolved_views'],
+            self._stats['ambiguous_view_names']
+        )
+        # A token may legitimately be unable to read many models (per-model
+        # permissions), so there is no ratio limit on forbidden models: a
+        # partial-permission crawl completes. The one safety net is "every
+        # model forbidden" — a token that can read NOTHING must not complete
+        # with zero topics and report success.
         forbidden = self._failures.get("model_yaml_forbidden", 0)
         if total_models > 0 and forbidden == total_models:
+            # When every 403 carried Omni's permission message a retry gets
+            # the same answers, so fail once; any other 403 may be a burst.
             raise OmniApiError(
                 f"all {total_models} models returned 403 — the token cannot "
                 f"read any model's YAML. Check its scope on the Omni org, or "
                 f"lower rate_limit_rpm if this looks like a burst refusal. "
                 f"Aborting before transform.",
-                retryable=True,
+                status_code=403,
+                retryable=self._forbidden_permanent < forbidden,
             )
         if self._forbidden_model_ids:
+            by_kind = Counter(kind for kind, _ in self._forbidden_model_scopes)
+            by_connection = Counter(conn for _, conn in self._forbidden_model_scopes)
             logger.warning(
-                f"fetch_snapshot: {len(self._forbidden_model_ids)} model(s) "
-                f"returned 403 for their YAML and were skipped (token scope): "
-                f"{self._forbidden_model_ids[:20]}"
-                f"{' ...' if len(self._forbidden_model_ids) > 20 else ''}"
+                "fetch_snapshot: %s model(s) returned 403 for their YAML and were "
+                "skipped (token scope). By modelKind: %s. By connectionId: %s. "
+                "First ids: %s%s",
+                len(self._forbidden_model_ids),
+                dict(by_kind.most_common()),
+                dict(by_connection.most_common()),
+                self._forbidden_model_ids[:20],
+                " ..." if len(self._forbidden_model_ids) > 20 else "",
             )
 
         for model in models:
@@ -1739,8 +2012,13 @@ class ClientClass:
             doc["updatedAt"] = _parse_dt(doc.get("updatedAt"))
 
         logger.info(
-            f"fetch_snapshot done: connections={len(connections)} models={len(models)} "
-            f"folders={len(folders)} documents={len(documents)} topics={len(topics)}"
+            "fetch_snapshot done: connections=%s models=%s folders=%s "
+            "documents=%s topics=%s",
+            len(connections),
+            len(models),
+            len(folders),
+            len(documents),
+            len(topics)
         )
 
         return {

@@ -191,12 +191,14 @@ def section_source_to_topic_processes(entities: list[dict[str, Any]]) -> list[st
     _h2("Sample Process")
     _kv("qualifiedName", sample["attributes"].get("qualifiedName"))
     _kv("name", sample["attributes"].get("name"))
-    inputs = sample.get("relationshipAttributes", {}).get("inputs", [])
-    outputs = sample.get("relationshipAttributes", {}).get("outputs", [])
+    inputs = sample["attributes"].get("inputs", [])
+    outputs = sample["attributes"].get("outputs", [])
     _kv("inputs count", len(inputs))
     if inputs:
-        _kv("first input table QN", inputs[0].get("uniqueAttributes", {}).get("qualifiedName"))
-        print("    ^ verify this matches an existing Atlan Table qualifiedName!")
+        ident = inputs[0].get("attributes", {}).get("arsIdentity", {})
+        _kv("first input lookup", ident.get("components"))
+        print("    ^ publish resolves this against the warehouse connector's assets;")
+        print("      the names must match the warehouse's case exactly.")
 
     warnings: list[str] = []
     if outputs and outputs[0].get("typeName") != "OmniV01Topic":
