@@ -16,13 +16,15 @@ workflow.logger = logger
 # The heartbeat is what makes the ceiling enforceable — Temporal delivers the
 # timeout/cancellation to the worker on a heartbeat, so without one a timed-out
 # activity keeps running unobserved (one run continued ~9h44m past its deadline).
-# Restored to the original 8h (v0.2.7). Atlan asked for 2h in July on the
-# grounds that 8h "hides hung runs" — the heartbeat below now covers that case
-# in ~5 minutes, so the ceiling's only remaining job is to bound total work.
-# Measured post-fix runtime on the largest deployment we have data for is ~3h,
-# so 8h leaves ~2.7x headroom for growth. Workflow execution_timeout is 24h
-# (measured), so this fits.
-FETCH_START_TO_CLOSE_TIMEOUT = timedelta(hours=8)
+#
+# Raised from 8h to 20h on 2026-12-04 at Atlan's request. A customer tenant has
+# ~80k models, ~38.4k content-backed. At the 60 rpm Omni API cap that's ~13h
+# wall clock; both attempts of the prior 8h ceiling timed out at the same point.
+# Workflow execution_timeout is 24h, so 20h fits with 4h headroom for publish.
+# This is a STOPGAP for v0.4.x. v3 (PR #22) checkpoints finished models every
+# 2 min and resumes across up to 3 attempts of 8h each, so the ceiling can
+# come back down once v3 lands and the customer migrates.
+FETCH_START_TO_CLOSE_TIMEOUT = timedelta(hours=20)
 FETCH_HEARTBEAT_TIMEOUT = timedelta(minutes=5)
 SHORT_ACTIVITY_TIMEOUT = timedelta(seconds=60)
 
