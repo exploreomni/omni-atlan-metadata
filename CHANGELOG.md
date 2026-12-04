@@ -6,7 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.5.0] - 2026-12-01
 
-Includes the 0.4.7 fix below.
+Includes the 0.4.7 fix below. The 0.4.8 20h ceiling does not carry over: the
+v2 workflow is gone, and the crawl runs as 3 attempts of up to 8h that resume
+from a checkpoint (22h in total).
 
 ### Changed
 
@@ -104,6 +106,27 @@ Includes the 0.4.7 fix below.
 - **`verify_ssl` is parsed as a flag.** A blank value keeps TLS
   verification on, and the string `false` turns it off. Before, a blank
   value turned it off and `"false"` left it on.
+
+## [0.4.8] - 2026-12-04
+
+### Changed
+
+- **`FETCH_START_TO_CLOSE_TIMEOUT` raised from 8h to 20h.** A customer
+  tenant has ~80k models, ~38.4k content-backed after the 0.4.7
+  workbook filter. At the 60 rpm Omni cap that's ~13h wall clock —
+  both attempts on 0.4.7 timed out at the 8h ceiling after reading
+  ~22.5k of 38.4k models, retry restarted from zero, same outcome.
+  Workflow execution_timeout is 24h so 20h fits with 4h headroom for
+  publish.
+
+  **Stopgap.** v3 (PR #22) checkpoints finished models every 2 min and
+  resumes across 3 attempts of 8h each. Once the customer migrates to
+  0.5.0 this ceiling will come back down (Atlan asked us to revert it
+  with v3).
+
+  Added `tests/test_workflow.py` so a future bump that pushes past the
+  workflow execution_timeout, or a revert below the measured 13h customer
+  ceiling, fails loud.
 
 ## [0.4.7] - 2026-12-02
 
