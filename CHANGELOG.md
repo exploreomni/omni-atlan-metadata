@@ -4,6 +4,19 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.8] - 2026-12-04
+
+### Changed
+
+- **The extract activity's timeout is raised from 8h to 20h.** A customer
+  workspace now has ~80k models, ~38.4k of which need a detailed fetch. At the
+  60 requests/min API limit that crawl needs ~13h, and both 8h attempts timed
+  out at ~22.5k models (0.4.7 logs, 2026-12-04). 20h fits inside the 24h
+  workflow limit with ~4h left for transform and publish. A retry still
+  restarts the crawl from zero in v2 (`maximum_attempts=1`), so a crawl that
+  also exceeds 20h cannot be rescued here. This is a stopgap: the v3 release
+  resumes from a checkpoint and goes back to 8h per attempt.
+
 ## [0.4.7] - 2026-12-02
 
 ### Fixed

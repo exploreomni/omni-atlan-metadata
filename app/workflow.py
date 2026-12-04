@@ -16,13 +16,16 @@ workflow.logger = logger
 # The heartbeat is what makes the ceiling enforceable — Temporal delivers the
 # timeout/cancellation to the worker on a heartbeat, so without one a timed-out
 # activity keeps running unobserved (one run continued ~9h44m past its deadline).
-# Restored to the original 8h (v0.2.7). Atlan asked for 2h in July on the
-# grounds that 8h "hides hung runs" — the heartbeat below now covers that case
-# in ~5 minutes, so the ceiling's only remaining job is to bound total work.
-# Measured post-fix runtime on the largest deployment we have data for is ~3h,
-# so 8h leaves ~2.7x headroom for growth. Workflow execution_timeout is 24h
-# (measured), so this fits.
-FETCH_START_TO_CLOSE_TIMEOUT = timedelta(hours=8)
+# 20h. The crawl is rate-limited to ~60 requests/min and fetches about one
+# model per request, so its time grows with the org: a customer workspace with
+# ~80k models (38.4k needing a detailed fetch) measured ~13h, and two 8h
+# attempts both timed out at ~22.5k of 38.4k models (2026-12-04). This is a
+# stopgap: v3 checkpoints finished models and resumes a retry instead of
+# restarting, so the v3 release goes back to bounded per-attempt timeouts.
+# The heartbeat below still covers a hung run in ~5 minutes; the ceiling only
+# bounds total work. Workflow execution_timeout is 24h, so 20h leaves ~4h for
+# transform and publish after the crawl.
+FETCH_START_TO_CLOSE_TIMEOUT = timedelta(hours=20)
 FETCH_HEARTBEAT_TIMEOUT = timedelta(minutes=5)
 SHORT_ACTIVITY_TIMEOUT = timedelta(seconds=60)
 
