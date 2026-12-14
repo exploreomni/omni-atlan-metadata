@@ -39,6 +39,14 @@ from a checkpoint (22h in total).
 
 ### Added
 
+- **An invalid `atlan_source_connection_map` fails the run, and warehouse
+  lineage is reported.** A map that was bad JSON, not an object, or held a
+  value that is not an Atlan connection qualifiedName used to be ignored, so
+  every run finished green with no warehouse lineage. It now fails before the
+  crawl starts. The run output reports `source_lineage_processes`,
+  `source_lineage_inputs` and a `warnings` list (map keys that are not Omni
+  connection ids; a map that produced no lineage). Tables publish cannot find
+  are dropped in publish and are not visible to the worker.
 - **A crawl with transient fetch failures fails instead of publishing a
   thin result.** Publish deletes what a run does not return, so a swallowed
   5xx, timeout or burst 403 would delete the asset behind it on the next run.
