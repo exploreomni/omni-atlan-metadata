@@ -149,6 +149,20 @@
     },
     {
       "contract": "OmniRunOutput",
+      "field": "source_lineage_inputs",
+      "required": false,
+      "status": "active",
+      "type": "int"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "source_lineage_processes",
+      "required": false,
+      "status": "active",
+      "type": "int"
+    },
+    {
+      "contract": "OmniRunOutput",
       "field": "status",
       "required": null,
       "status": "active",
@@ -160,6 +174,13 @@
       "required": false,
       "status": "active",
       "type": "str"
+    },
+    {
+      "contract": "OmniRunOutput",
+      "field": "warnings",
+      "required": false,
+      "status": "active",
+      "type": "list[str]"
     }
   ],
   "version": 2

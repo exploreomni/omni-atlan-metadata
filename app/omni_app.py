@@ -136,20 +136,43 @@ def connection_epoch_ms(connection_qualified_name: str) -> str:
 
 
 def parse_source_connection_map(value: str) -> dict[str, str]:
-    """Parse the form's free-text JSON map; tolerate an empty or bad value."""
+    """Parse the form's free-text JSON map of Omni connectionId -> Atlan
+    source-connection qualifiedName.
+
+    A blank value means "no warehouse lineage". Anything else must be valid:
+    a map that is silently ignored lets every run finish green with no
+    lineage, so a bad one fails the run before the crawl starts.
+    """
     if not value or not value.strip():
         return {}
+    problem = ""
     try:
         parsed = json.loads(value)
-    except ValueError:
-        logger.warning(
-            "atlan_source_connection_map is not valid JSON; ignoring it.", exc_info=True
+    except ValueError as exc:
+        parsed = None
+        problem = f"it is not valid JSON ({exc})"
+    if not problem and not isinstance(parsed, dict):
+        problem = "it must be a JSON object of Omni connectionId -> Atlan connection qualifiedName"
+    result: dict[str, str] = {}
+    if not problem:
+        for key, qn in parsed.items():
+            text = str(qn).strip().rstrip("/") if isinstance(qn, str) else ""
+            segments = text.split("/")
+            if not key or len(segments) < 3 or not all(segments[:3]):
+                problem = (
+                    f"{key!r} maps to {qn!r}, which is not an Atlan connection "
+                    "qualifiedName like 'default/snowflake/1700000000'"
+                )
+                break
+            result[str(key)] = qn
+    if problem:
+        # conformance: ignore[P049] strict on purpose: a bad map would otherwise
+        # produce a green run with no warehouse lineage.
+        raise InvalidInputError(
+            message=f"atlan_source_connection_map is invalid: {problem}.",
+            field="atlan_source_connection_map",
         )
-        return {}
-    if not isinstance(parsed, dict):
-        logger.warning("atlan_source_connection_map is not a JSON object; ignoring it.")
-        return {}
-    return {str(k): str(v) for k, v in parsed.items() if k and v}
+    return result
 
 
 def ars_lookup_connection_qns(source_connection_map: dict[str, str]) -> list[str]:
@@ -250,6 +273,41 @@ def _as_task_error(exc: OmniApiError) -> Exception:
     if exc.status_code == 403:
         return AppPermissionDeniedError(message=message, cause=exc)
     return InternalError(message=message, retryable=False, cause=exc)
+
+
+def summarize_source_lineage(
+    entities: list[dict[str, Any]],
+    source_map: dict[str, str],
+    omni_connection_ids: set[str],
+) -> tuple[int, int, list[str]]:
+    """Count the warehouse-lineage records emitted, and say what looks wrong.
+
+    Publish resolves each source table against live assets and drops the ones
+    it cannot find, which the worker cannot see. What it can see: a map whose
+    connection ids Omni does not have, and a map that produced no lineage at
+    all. Returns (processes, inputs, warnings).
+    """
+    processes = 0
+    inputs = 0
+    for entity in entities:
+        if _has_ars_ref(entity):
+            processes += 1
+            inputs += len((entity.get("attributes") or {}).get("inputs") or [])
+    warnings: list[str] = []
+    if source_map:
+        unknown = sorted(k for k in source_map if k not in omni_connection_ids)
+        if unknown:
+            warnings.append(
+                "atlan_source_connection_map names Omni connection ids this org "
+                f"does not have: {unknown[:10]}"
+            )
+        if processes == 0:
+            warnings.append(
+                "atlan_source_connection_map is set but no warehouse lineage was "
+                "emitted: no topic of a mapped connection had a view with a "
+                "catalog, schema and table name"
+            )
+    return processes, inputs, warnings
 
 
 CHECKPOINT_DIR = "crawl-checkpoint"
@@ -367,6 +425,20 @@ class OmniApp(App):
             forbidden[:50],
         )
 
+        lineage_processes, lineage_inputs, warnings = summarize_source_lineage(
+            entities,
+            dict(input.atlan_source_connection_map),
+            {str(c.get("id")) for c in snapshot.get("connections", []) if c.get("id")},
+        )
+        for warning in warnings:
+            logger.warning("Warehouse lineage: %s", warning)
+        logger.info(
+            "Warehouse lineage: %d records with %d source tables sent to publish "
+            "to resolve (publish drops tables it cannot find)",
+            lineage_processes,
+            lineage_inputs,
+        )
+
         return ExtractTransformOutput(
             files=[
                 TransformedFile(
@@ -382,6 +454,9 @@ class OmniApp(App):
                 for k, v in dict(getattr(run_client, "_failures", {})).items()
             },
             forbidden_models_total=len(forbidden),
+            source_lineage_processes=lineage_processes,
+            source_lineage_inputs=lineage_inputs,
+            warnings=warnings,
         )
 
     @task(timeout_seconds=300, retry_max_attempts=2)
@@ -456,4 +531,7 @@ class OmniApp(App):
             current_state_prefix=f"argo-artifacts/{connection_qn}/current-state",
             ars_lookup_connection_qns=ars_lookup_connection_qns(source_map),
             entity_count=result.entity_count,
+            source_lineage_processes=result.source_lineage_processes,
+            source_lineage_inputs=result.source_lineage_inputs,
+            warnings=result.warnings,
         )

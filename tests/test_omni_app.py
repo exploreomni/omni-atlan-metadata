@@ -93,13 +93,42 @@ def test_workbook_filter_flag_strings(value, expected):
 
 
 def test_source_connection_map_parses_json():
-    raw = json.dumps({"snow-uuid": "default/snowflake/1", "": "x", "bq": ""})
-    assert parse_source_connection_map(raw) == {"snow-uuid": "default/snowflake/1"}
+    raw = json.dumps({"snow-uuid": "default/snowflake/1", "bq": "default/bigquery/2"})
+    assert parse_source_connection_map(raw) == {
+        "snow-uuid": "default/snowflake/1",
+        "bq": "default/bigquery/2",
+    }
 
 
-@pytest.mark.parametrize("raw", ["", "   ", "not json", "[1, 2]"])
-def test_source_connection_map_bad_or_empty_is_empty(raw):
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_a_blank_source_connection_map_means_no_lineage(raw):
     assert parse_source_connection_map(raw) == {}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "[1, 2]",
+        '{"c1": ""}',
+        '{"": "default/snowflake/1"}',
+        '{"c1": "snowflake"}',
+        '{"c1": "default/snowflake"}',
+        '{"c1": 5}',
+        '{"c1": "default/snowflake/1", "c2": "oops"}',
+    ],
+)
+def test_an_invalid_source_connection_map_fails_the_run_instead_of_being_ignored(raw):
+    """Ignoring it lets every run finish green with no warehouse lineage."""
+    with pytest.raises(InvalidInputError) as exc:
+        parse_source_connection_map(raw)
+    assert "atlan_source_connection_map" in str(exc.value)
+
+
+def test_a_trailing_slash_on_a_connection_qualified_name_is_accepted():
+    assert parse_source_connection_map('{"c1": "default/snowflake/1/"}') == {
+        "c1": "default/snowflake/1/"
+    }
 
 
 # --- credentials --------------------------------------------------------------
@@ -516,3 +545,64 @@ async def test_a_failed_cleanup_does_not_fail_the_run():
     with patch("app.omni_app.delete_prefix", AsyncMock(side_effect=OSError("store down"))):
         out = await OmniApp().delete_checkpoint(DeleteCheckpointInput(prefix=PREFIX))
     assert out.deleted == 0
+
+
+# --- warehouse lineage diagnostics ----------------------------------------------
+
+
+def _lineage_process(inputs: int) -> dict:
+    return {
+        "typeName": "Process",
+        "attributes": {
+            "qualifiedName": "p",
+            "inputs": [
+                {"typeName": "Table", "attributes": {"arsIdentity": {"components": {}}}}
+                for _ in range(inputs)
+            ],
+        },
+    }
+
+
+def test_lineage_summary_counts_the_records_sent_to_publish():
+    from app.omni_app import summarize_source_lineage
+
+    plain = {"typeName": "Process", "attributes": {"inputs": [], "outputs": []}}
+    processes, inputs, warnings = summarize_source_lineage(
+        [_lineage_process(2), _lineage_process(1), plain],
+        {"c1": "default/snowflake/1"},
+        {"c1"},
+    )
+    assert (processes, inputs, warnings) == (2, 3, [])
+
+
+def test_a_map_that_produced_no_lineage_is_reported():
+    from app.omni_app import summarize_source_lineage
+
+    _, _, warnings = summarize_source_lineage(
+        [], {"c1": "default/snowflake/1"}, {"c1"}
+    )
+    assert len(warnings) == 1 and "no warehouse lineage was emitted" in warnings[0]
+
+
+def test_map_keys_that_are_not_omni_connections_are_reported():
+    from app.omni_app import summarize_source_lineage
+
+    _, _, warnings = summarize_source_lineage(
+        [_lineage_process(1)], {"typo": "default/snowflake/1"}, {"c1"}
+    )
+    assert len(warnings) == 1 and "typo" in warnings[0]
+
+
+def test_no_map_means_no_lineage_warnings():
+    from app.omni_app import summarize_source_lineage
+
+    assert summarize_source_lineage([], {}, {"c1"}) == (0, 0, [])
+
+
+@pytest.mark.asyncio
+async def test_the_task_output_carries_the_lineage_summary_and_warnings():
+    out, *_ = await _run_task(transform_entities=[_lineage_process(2)])
+    assert out.source_lineage_processes == 1
+    assert out.source_lineage_inputs == 2
+    # SNAPSHOT's connections do not include "c1", the key the task test maps.
+    assert any("c1" in w for w in out.warnings)

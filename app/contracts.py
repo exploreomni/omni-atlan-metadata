@@ -127,6 +127,11 @@ class OmniRunOutput(Output):
         default_factory=list
     )
     entity_count: int = 0
+    # Warehouse lineage sent to publish to resolve, and anything the worker
+    # could see wrong with it. Publish's own drops are not visible here.
+    source_lineage_processes: int = 0
+    source_lineage_inputs: int = 0
+    warnings: Annotated[list[str], MaxItems(20)] = Field(default_factory=list)
 
 
 class ExtractTransformInput(Input):
@@ -171,6 +176,9 @@ class ExtractTransformOutput(Output):
         default_factory=dict
     )
     forbidden_models_total: int = 0
+    source_lineage_processes: int = 0
+    source_lineage_inputs: int = 0
+    warnings: Annotated[list[str], MaxItems(20)] = Field(default_factory=list)
 
 
 class DeleteCheckpointInput(Input):
