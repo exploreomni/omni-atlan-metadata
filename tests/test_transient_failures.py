@@ -111,3 +111,32 @@ def test_early_attempts_tolerate_nothing_and_the_last_a_small_share():
 
 def test_outside_a_task_the_attempt_is_the_first():
     assert current_attempt() == 1
+
+
+@respx.mock
+def test_a_flaky_document_still_lets_the_attempt_crawl_and_checkpoint_its_models():
+    """Failing before the model pass would bank no progress, so the last attempt
+    would have to crawl the whole org alone."""
+    respx.get(f"{BASE}/connections").mock(
+        return_value=httpx.Response(200, json={"connections": []})
+    )
+    respx.get(f"{BASE}/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={"records": [{"id": "mod1", "modelKind": "SHARED"}], "pageInfo": {"hasNextPage": False}},
+        )
+    )
+    respx.get(f"{BASE}/folders").mock(return_value=httpx.Response(200, json=EMPTY))
+    respx.get(f"{BASE}/documents").mock(
+        return_value=httpx.Response(
+            200, json={"records": [{"identifier": "bad"}], "pageInfo": {"hasNextPage": False}}
+        )
+    )
+    respx.get(f"{BASE}/documents/bad").mock(return_value=httpx.Response(500))
+    respx.get(f"{BASE}/models/mod1/yaml").mock(
+        return_value=httpx.Response(200, json={"files": {}})
+    )
+    reports = []
+    with pytest.raises(OmniApiError, match="document_detail"):
+        _client().fetch_snapshot(max_transient_failure_rate=0.0, on_model_done=reports.append)
+    assert [r["model_id"] for r in reports] == ["mod1"]

@@ -1804,10 +1804,6 @@ class ClientClass:
                         "fetch_snapshot progress: docs %s/%s", done_docs, total_docs
                     )
 
-        self._check_transient_failures(
-            max_transient_failure_rate, {"document_detail": len(documents)}
-        )
-
         # Drop content-less workbook models before the YAML fan-out. Every
         # model still lands in `models` (so `model_to_connection` and the
         # `omniV01BaseModel` edge behave exactly as before); the transformer
@@ -1952,6 +1948,10 @@ class ClientClass:
                 "model_yaml": total_models,
                 "override_probe": total_models,
                 "topic_detail": topic_fetches,
+                # Checked here, not after the document pass, so an attempt that
+                # had a flaky document fetch still crawls and checkpoints its
+                # models before failing; the retry then resumes them.
+                "document_detail": len(documents),
             },
         )
         logger.info(
