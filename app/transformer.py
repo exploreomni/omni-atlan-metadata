@@ -130,11 +130,16 @@ class OmniMetadataTransformer:
         # the workbook actually redefines keep owning==modelId (their own).
         # Used by Process builders to canonicalize tile references pulled from
         # document detail (queryPresentations[].modelId).
-        topic_owner: dict[tuple[str, str], str] = {
-            (row["modelId"], row["name"]): row.get("owningModelId") or row["modelId"]
-            for row in topics
-            if row.get("modelId") and row.get("name")
-        }
+        # The client drops inherited copies as it collects topics, so it hands
+        # over the owners tiles need in `topic_owner`, copies included. A
+        # snapshot without it (older client, tests) is built from the records.
+        topic_owner: dict[tuple[str, str], str] = snapshot.get("topic_owner")
+        if topic_owner is None:
+            topic_owner = {
+                (row["modelId"], row["name"]): row.get("owningModelId") or row["modelId"]
+                for row in topics
+                if row.get("modelId") and row.get("name")
+            }
 
         # Emit-set gating: compute what will actually be emitted BEFORE any
         # relationship gets written, so cross-entity references can be gated

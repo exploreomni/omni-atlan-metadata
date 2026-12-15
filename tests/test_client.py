@@ -865,10 +865,13 @@ def test_workbook_chain_climbs_past_shared_extension_to_shared():
             params={"mode": "extension"},
         ).mock(return_value=httpx.Response(200, json={"files": {}}))
 
-    snapshot = make_client().fetch_snapshot(crawl_only_content_backed_workbooks=False)
-    topics_by_model = {t["modelId"]: t for t in snapshot["topics"]}
+    client = make_client()
+    snapshot = client.fetch_snapshot(crawl_only_content_backed_workbooks=False)
     # The workbook's topic climbs past the SHARED_EXTENSION straight to SHARED.
-    assert topics_by_model["wb1"]["owningModelId"] == "shared1"
+    # Its record is then an inherited copy of ext1's and is dropped; a record
+    # stamped with any other owner would differ and be kept.
+    assert client._stats["topic_records"] == 3
+    assert {t["owningModelId"] for t in snapshot["topics"]} == {"shared1"}
 
 
 @respx.mock

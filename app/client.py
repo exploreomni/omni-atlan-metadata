@@ -9,13 +9,15 @@ import hashlib
 import random
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import httpx
 import yaml
 from application_sdk.observability.logger_adaptor import get_logger
 
 from app.model_filter import is_workbook_without_content
+from app.checkpoint import topic_records
+from app.topic_collector import TopicCollector, tile_pairs_from_documents
 
 logger = get_logger(__name__)
 
@@ -230,6 +232,11 @@ _STATS_CATEGORIES = (
     # (measured: 390,313 topic parses across 6,163 models, one full CPU core
     # for 7h20m) this is the parse-hot path.
     "yaml_parse_cache_hits",
+    # Topic records the model pass returned, inherited copies included, and
+    # how many of those copies were dropped as unable to change the output
+    # (see `app.topic_collector`).
+    "topic_records",
+    "topic_copies_dropped",
 )
 
 # If more than this fraction of model-YAML fetches fail, abort after the
@@ -463,7 +470,7 @@ class ClientClass:
             self._model_tally.forbidden = None
             self._model_tally.complete = True
 
-    def _replay_finished_model(self, report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _replay_finished_model(self, report: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
         """Restore a model finished by an earlier attempt: its tallies, its
         forbidden-model entry, and its topics."""
         for category, count in (report.get("failures") or {}).items():
@@ -474,7 +481,7 @@ class ClientClass:
             self._forbidden_permanent += 1
             self._forbidden_model_ids.append(str(report["model_id"]))
             self._forbidden_model_scopes.append((str(forbidden[0]), str(forbidden[1])))
-        return list(report.get("topics") or [])
+        return topic_records(report)
 
     def load_credentials(self, credentials: dict[str, Any]) -> None:
         # Accept both credential shapes:
@@ -1872,13 +1879,21 @@ class ClientClass:
             key=lambda m: str(m.get("modelKind") or "").upper() != "SHARED"
         )
 
-        topics: list[dict[str, Any]] = []
+        # Copies of inherited topics are dropped as they arrive rather than
+        # held until the transformer collapses them: on the largest org they
+        # were 1.3M records for 841 topics.
+        collector = TopicCollector(
+            connection_of=lambda mid: (self._model_lookup.get(str(mid)) or {}).get(
+                "connectionId"
+            ),
+            tile_pairs=tile_pairs_from_documents(documents),
+        )
         finished = resume or {}
         to_crawl: list[dict[str, Any]] = []
         for m in topic_models:
             report = finished.get(str(m.get("id") or ""))
             if report is not None and report.get("complete"):
-                topics.extend(self._replay_finished_model(report))
+                collector.extend(self._replay_finished_model(report))
             else:
                 to_crawl.append(m)
         total_models = len(topic_models)
@@ -1893,7 +1908,7 @@ class ClientClass:
             model_futures = [executor.submit(self._crawl_model, m) for m in to_crawl]
             for future in as_completed(model_futures):
                 report = future.result()
-                topics.extend(report["topics"])
+                collector.extend(report["topics"])
                 if on_model_done is not None:
                     on_model_done(report)
                 done_models += 1
@@ -1903,7 +1918,8 @@ class ClientClass:
                     # by a run that times out mid-pass — which is exactly the
                     # run whose failure counts you need.
                     logger.info(
-                        "fetch_snapshot progress: models %s/%s, topics_so_far=%s, "
+                        "fetch_snapshot progress: models %s/%s, topics_so_far=%s "
+                        "(kept=%s), "
                         "topic_detail_cached=%s, topic_detail_404_keys_cached=%s, "
                         "topic_detail_probe_b_skipped=%s, topic_unresolved_views=%s, "
                         "ambiguous_view_names=%s, "
@@ -1912,7 +1928,8 @@ class ClientClass:
                         "document_detail_not_found=%s)",
                         done_models,
                         total_models,
-                        len(topics),
+                        collector.records,
+                        len(collector.rows),
                         len(self._topic_detail_cache),
                         self._stats['topic_detail_404_keys_cached'],
                         self._stats['topic_detail_probe_b_skipped'],
@@ -1941,7 +1958,11 @@ class ClientClass:
                     f"transform to avoid publishing a partial crawl.",
                     retryable=True,
                 )
-        topic_fetches = len(topics) + self._transient["topic_detail"]
+        self._stats["topic_records"] = collector.records
+        self._stats["topic_copies_dropped"] = collector.copies_dropped
+        # Every record counts as a fetch here, dropped copies included, so the
+        # failure rate means what it did before copies were dropped.
+        topic_fetches = collector.records + self._transient["topic_detail"]
         self._check_transient_failures(
             max_transient_failure_rate,
             {
@@ -2013,12 +2034,15 @@ class ClientClass:
 
         logger.info(
             "fetch_snapshot done: connections=%s models=%s folders=%s "
-            "documents=%s topics=%s",
+            "documents=%s topics=%s (from %s records; %s inherited copies "
+            "dropped)",
             len(connections),
             len(models),
             len(folders),
             len(documents),
-            len(topics)
+            len(collector.rows),
+            collector.records,
+            collector.copies_dropped,
         )
 
         return {
@@ -2026,7 +2050,10 @@ class ClientClass:
             "models": models,
             "folders": folders,
             "documents": documents,
-            "topics": topics,
+            "topics": collector.rows,
+            # Owners of the (modelId, topic) pairs tiles reference, including
+            # pairs whose record was a dropped copy.
+            "topic_owner": collector.tile_owner,
             "document_model_ids": document_model_ids,
             # Threaded to the transformer so its entity filter matches the
             # client's YAML pre-filter. Without this the transformer would

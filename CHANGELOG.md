@@ -4,6 +4,23 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - Unreleased
+
+### Changed
+
+- **Inherited topic copies are dropped as they are collected.** Each
+  workbook returns a copy of every topic it inherits, so the largest org
+  returned 1,312,132 topic records for 841 published topics, all held in
+  memory until the transform. A copy is now dropped on arrival when an
+  earlier record matches it in every field but `modelId` and comes from a
+  model on the same Omni connection, so it cannot change the output. Topics
+  a workbook redefines are always kept, and the owners tile lineage looks up
+  are recorded before the copy is dropped. On a synthetic org of that size,
+  peak memory for the topic records went from 1.24 GB to 32 MB. A resumed
+  attempt shares identical topic bodies while it reads the checkpoint back.
+  The crawl log reports `topic_records` and `topic_copies_dropped`, and the
+  transient-failure rate still counts every record.
+
 ## [0.5.0] - 2026-12-01
 
 Includes the 0.4.7 fix below. The 0.4.8 20h ceiling does not carry over: the

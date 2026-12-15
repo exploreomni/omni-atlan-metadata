@@ -18,7 +18,12 @@ import pytest
 import respx
 from application_sdk.storage import create_memory_store
 
-from app.checkpoint import CrawlCheckpoint, ModelCheckpointer, load_finished_models
+from app.checkpoint import (
+    CrawlCheckpoint,
+    ModelCheckpointer,
+    load_finished_models,
+    topic_records,
+)
 from app.client import ClientClass, OmniApiError
 
 BASE = "https://test.omniapp.co/api"
@@ -298,7 +303,7 @@ async def test_flushed_reports_are_read_back_and_beat_their_position():
     assert [(b.chunks, b.models_done) for b in beats] == [(1, 2), (2, 3)]
     loaded = await load_finished_models(PREFIX, beats[-1], store=store)
     assert set(loaded) == {"m1", "m2", "m3"}
-    assert loaded["m3"]["topics"] == [{"name": "m3_t"}]
+    assert list(topic_records(loaded["m3"])) == [{"name": "m3_t"}]
 
 
 @pytest.mark.asyncio

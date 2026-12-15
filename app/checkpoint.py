@@ -24,7 +24,7 @@ import json
 import os
 import tempfile
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Iterator, Mapping
 
 from application_sdk.contracts.base import HeartbeatDetails
 from application_sdk.observability.logger_adaptor import get_logger
@@ -123,6 +123,39 @@ class ModelCheckpointer:
             await self.flush()
 
 
+def _share_topic_bodies(report: dict[str, Any], bodies: dict[str, dict[str, Any]]) -> None:
+    """Hold a report's topics as shared bodies plus the model id.
+
+    Workbooks inherit the same topics, so the saved reports repeat each topic
+    once per workbook: about 1.3M records on the largest org. Identical bodies
+    (every field but ``modelId``) become one object, and the replay adds the
+    model id back one record at a time (see ``topic_records``).
+    """
+    topics = report.get("topics") or []
+    model_ids = {t.get("modelId") for t in topics}
+    if len(model_ids) != 1 or not all("modelId" in t for t in topics):
+        return
+    shared = []
+    for topic in topics:
+        body = {k: v for k, v in topic.items() if k != "modelId"}
+        key = json.dumps(body, sort_keys=True, default=str)
+        shared.append(bodies.setdefault(key, body))
+    report["topic_model_id"] = model_ids.pop()
+    report["topic_bodies"] = shared
+    del report["topics"]
+
+
+def topic_records(report: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    """A finished model's topic records, in their saved order, whichever form
+    the report holds them in."""
+    if "topic_bodies" in report:
+        model_id = report["topic_model_id"]
+        for body in report["topic_bodies"]:
+            yield {"modelId": model_id, **body}
+    else:
+        yield from report.get("topics") or []
+
+
 async def load_finished_models(
     prefix: str, checkpoint: CrawlCheckpoint | None, *, store: Any = None
 ) -> dict[str, dict[str, Any]]:
@@ -135,6 +168,7 @@ async def load_finished_models(
     if checkpoint is None or checkpoint.chunks <= 0:
         return {}
     finished: dict[str, dict[str, Any]] = {}
+    bodies: dict[str, dict[str, Any]] = {}
     unreadable = 0
     with tempfile.TemporaryDirectory(prefix="omni-checkpoint-") as tmp:
         for index in range(checkpoint.chunks):
@@ -153,6 +187,7 @@ async def load_finished_models(
                 )
                 continue
             for report in reports:
+                _share_topic_bodies(report, bodies)
                 finished[str(report["model_id"])] = report
     logger.info(
         "Resuming the model pass: %d models already finished (%d of %d "
