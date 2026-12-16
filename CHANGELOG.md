@@ -6,6 +6,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.5.1] - Unreleased
 
+### Fixed
+
+- **Warehouse lineage now goes through query views.** A query view
+  (`.query.view`) has no `table_name`, so a topic built on or joining one
+  lost those tables from its source lineage. A `query:` query view names its
+  sources by `base_view` and by each field's `<view>.<field>` key; they are
+  now followed to their tables, including query views built on query views
+  (to a depth of 5). Sources not in the model's YAML are counted in
+  `query_view_sources_unresolved`. `sql:` query views are still skipped, as
+  their tables would need the SQL parsed.
+
 ### Changed
 
 - **Inherited topic copies are dropped as they are collected.** Each

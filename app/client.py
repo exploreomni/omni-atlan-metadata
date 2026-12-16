@@ -237,6 +237,8 @@ _STATS_CATEGORIES = (
     # (see `app.topic_collector`).
     "topic_records",
     "topic_copies_dropped",
+    # Views a query view names that are not in the model's YAML.
+    "query_view_sources_unresolved",
 )
 
 # If more than this fraction of model-YAML fetches fail, abort after the
@@ -1418,21 +1420,26 @@ class ClientClass:
             # emitting lineage that is silently missing a table.
             self._warn_unresolved(context, dedupe_key, tuple(unresolved))
             return None
+        listed: set[str] = set()
         for view_name in ordered:
             view = _resolve_view(views, aliases, view_name)
-            # A view we DID resolve but that carries no `table_name` is legitimate
-            # (a derived view with no physical table); skip it, do not fall back.
-            table_name = view.get("table_name")
-            if not table_name:
-                continue
-            view_sources.append(
-                {
-                    "viewName": view_name,
-                    "tableName": table_name,
-                    "schema": view.get("schema"),
-                    "catalog": view.get("catalog"),
-                }
-            )
+            # A view with no `table_name` has no physical table of its own. A
+            # query view (`query:` block) is built on other views, so trace it
+            # to theirs; any other such view (`sql:`, derived) is skipped.
+            for source_name, source in self._tables_behind_view(
+                view_name, view, views, aliases
+            ):
+                if source_name in listed:
+                    continue
+                listed.add(source_name)
+                view_sources.append(
+                    {
+                        "viewName": source_name,
+                        "tableName": source["table_name"],
+                        "schema": source.get("schema"),
+                        "catalog": source.get("catalog"),
+                    }
+                )
         base_view = (
             _resolve_view(views, aliases, base_view_name) or {}
         ) if base_view_name else {}
@@ -1445,6 +1452,54 @@ class ClientClass:
             "measureNames": [],
             "viewSources": view_sources,
         }
+
+    def _tables_behind_view(
+        self,
+        view_name: str,
+        view: dict[str, Any],
+        views: dict[str, dict[str, Any]],
+        aliases: dict[str, str],
+        depth: int = 0,
+        seen: set[int] | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """The views with a physical table that `view` reads, as (name, view).
+
+        A view with a `table_name` is its own source. A query view's `query:`
+        block names its sources by `base_view` and by each field's
+        `<view>.<field>` key, so those are followed, to a depth of 5 and never
+        through the same view twice. A source that cannot be resolved is
+        counted in `query_view_sources_unresolved` and left out: the topic API
+        does not trace query views either, so falling back would not find it.
+        A `sql:` query view would need its SQL parsed and is skipped.
+        """
+        if view.get("table_name"):
+            return [(view_name, view)]
+        query = view.get("query")
+        if not isinstance(query, dict) or depth >= 5:
+            return []
+        seen = set() if seen is None else seen
+        if id(view) in seen:
+            return []
+        seen.add(id(view))
+        names: list[str] = []
+        base = query.get("base_view")
+        if isinstance(base, str) and base:
+            names.append(base)
+        fields = query.get("fields")
+        keys = fields.keys() if isinstance(fields, dict) else (fields or [])
+        for key in keys:
+            if isinstance(key, str) and "." in key:
+                names.append(key.split(".", 1)[0])
+        found: list[tuple[str, dict[str, Any]]] = []
+        for name in dict.fromkeys(names):
+            source = _resolve_view(views, aliases, name)
+            if not isinstance(source, dict):
+                self._stats["query_view_sources_unresolved"] += 1
+                continue
+            found.extend(
+                self._tables_behind_view(name, source, views, aliases, depth + 1, seen)
+            )
+        return found
 
     def _note_ambiguous_views(
         self, ambiguous: Mapping[str, set[str]], model_id: Any
