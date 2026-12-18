@@ -32,6 +32,11 @@ from pathlib import Path
 # Ensure the app/ package resolves when running the script from the repo root.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# The SDK's log shipper writes to the worker's object store, which a laptop
+# run does not have; left on, the first log line fails the script. Read on the
+# first application_sdk import, so it is set before app/ is imported.
+os.environ.setdefault("ATLAN_ENABLE_OBSERVABILITY_STORE_SINK", "false")
+
 from app.client import ClientClass  # noqa: E402
 from app.transformer import OmniMetadataTransformer  # noqa: E402
 

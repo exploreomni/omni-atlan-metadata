@@ -191,19 +191,33 @@ def section_source_to_topic_processes(entities: list[dict[str, Any]]) -> list[st
     _h2("Sample Process")
     _kv("qualifiedName", sample["attributes"].get("qualifiedName"))
     _kv("name", sample["attributes"].get("name"))
-    inputs = sample.get("relationshipAttributes", {}).get("inputs", [])
-    outputs = sample.get("relationshipAttributes", {}).get("outputs", [])
+    inputs = sample["attributes"].get("inputs", [])
+    outputs = sample["attributes"].get("outputs", [])
     _kv("inputs count", len(inputs))
     if inputs:
-        _kv("first input table QN", inputs[0].get("uniqueAttributes", {}).get("qualifiedName"))
-        print("    ^ verify this matches an existing Atlan Table qualifiedName!")
+        ident = inputs[0].get("attributes", {}).get("arsIdentity", {})
+        _kv("first input lookup", ident.get("components"))
+        print("    ^ publish resolves this against the warehouse connector's assets;")
+        print("      the names must match the warehouse's case exactly.")
 
+    # Warehouse tables feed a topic, or a dashboard whose tiles have no topic.
+    expected = {"/process/source/topic/": "OmniV01Topic",
+                "/process/source/document/": "OmniV01Document"}
     warnings: list[str] = []
-    if outputs and outputs[0].get("typeName") != "OmniV01Topic":
-        warnings.append(
-            f"Source-to-topic Process outputs[0] typeName must be OmniV01Topic, "
-            f"got {outputs[0].get('typeName')}"
-        )
+    to_docs = 0
+    for proc in procs:
+        qn = proc["attributes"].get("qualifiedName", "")
+        kind = next((k for k in expected if k in qn), None)
+        to_docs += kind == "/process/source/document/"
+        outs = proc["attributes"].get("outputs") or []
+        got = outs[0].get("typeName") if outs else None
+        if kind is None or got != expected[kind]:
+            warnings.append(
+                f"Source Process {qn} outputs[0] typeName must be "
+                f"{expected.get(kind, 'OmniV01Topic or OmniV01Document')}, got {got}"
+            )
+            break
+    _kv("of which source->document (topic-less tiles)", to_docs)
     return warnings
 
 

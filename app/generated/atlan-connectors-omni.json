@@ -1,0 +1,102 @@
+{
+  "icon": "https://atlan-public.s3.eu-west-1.amazonaws.com/logos_and_icons/omni_logo.jpg",
+  "helpdeskLink": "",
+  "logo": "https://atlan-public.s3.eu-west-1.amazonaws.com/logos_and_icons/omni_logo.jpg",
+  "connector": "omni",
+  "defaultConnectorType": "rest",
+  "config": {
+    "properties": {
+      "name": {
+        "type": "string",
+        "required": false,
+        "ui": {
+          "label": "Name",
+          "hidden": true,
+          "placeholder": "Host Name"
+        }
+      },
+      "connector": {
+        "type": "string",
+        "required": false,
+        "ui": {
+          "label": "Connector",
+          "hidden": true,
+          "placeholder": "Connector"
+        }
+      },
+      "connectorType": {
+        "type": "string",
+        "required": false,
+        "ui": {
+          "key": "_host",
+          "label": "connectorType",
+          "placeholder": "connectorType",
+          "hidden": true
+        }
+      },
+      "host": {
+        "type": "string",
+        "required": true,
+        "ui": {
+          "widget": "input",
+          "label": "Omni API base URL",
+          "hidden": false,
+          "help": "Enter the Omni API base URL without a trailing '/'. Format: https://<your-org>.omniapp.co/api.",
+          "placeholder": "https://your-org.omniapp.co/api",
+          "grid": 8
+        }
+      },
+      "auth-type": {
+        "type": "string",
+        "enum": [
+          "apikey"
+        ],
+        "default": "apikey",
+        "required": true,
+        "enumNames": [
+          "API Key"
+        ],
+        "ui": {
+          "widget": "radio",
+          "hidden": true,
+          "label": "Authentication"
+        }
+      },
+      "apikey": {
+        "type": "object",
+        "ui": {
+          "widget": "nested",
+          "label": "",
+          "hidden": true,
+          "nestedValue": false
+        },
+        "properties": {
+          "password": {
+            "type": "string",
+            "required": true,
+            "ui": {
+              "widget": "password",
+              "label": "API key",
+              "hidden": false,
+              "help": "Generate an API key in Omni under Settings → API Keys.",
+              "placeholder": "Omni API key",
+              "grid": 8
+            }
+          }
+        }
+      }
+    },
+    "anyOf": [
+      {
+        "properties": {
+          "auth-type": {
+            "const": "apikey"
+          }
+        },
+        "required": [
+          "apikey"
+        ]
+      }
+    ]
+  }
+}
