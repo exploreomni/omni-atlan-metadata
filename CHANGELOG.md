@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.5.2] - Unreleased
 
+The first release on application-sdk v3: 0.5.0 and 0.5.1 below were not
+released on their own, so this release carries all three.
+
 ### Added
 
 - **Uploads are tagged `omni-upload`.** A view on an uploaded CSV or
@@ -27,7 +30,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   document's unsaved state) is counted in `tile_views_unresolved` and
   logged, and gets no lineage.
 
-## [0.5.1] - Unreleased
+## [0.5.1] - Not released separately (ships in 0.5.2)
 
 ### Fixed
 
@@ -55,7 +58,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The crawl log reports `topic_records` and `topic_copies_dropped`, and the
   transient-failure rate still counts every record.
 
-## [0.5.0] - 2026-12-01
+## [0.5.0] - Not released separately (ships in 0.5.2)
 
 Includes the 0.4.7 fix below. The 0.4.8 20h ceiling does not carry over: the
 v2 workflow is gone, and the crawl runs as 3 attempts of up to 8h that resume
