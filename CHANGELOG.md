@@ -30,6 +30,20 @@ released on their own, so this release carries all three.
   document's unsaved state) is counted in `tile_views_unresolved` and
   logged, and gets no lineage.
 
+### Changed
+
+- **A source map that produces no warehouse lineage fails the run.** When
+  `atlan_source_connection_map` is set and the crawl emits no warehouse
+  lineage at all, the run now fails with an input error before anything is
+  uploaded, so publish changes nothing. Before, it logged a warning and
+  reported success, which is how warehouse lineage went missing unnoticed
+  from 0.4.5 on. Clear the map to run without warehouse lineage.
+- **The last attempt tolerates up to 25 transient document failures.**
+  Documents are few, so a short burst of rate limiting put them over the 2%
+  share (17 of 513, 3.3%) and failed an otherwise complete last attempt. The
+  floor applies only where a share is tolerated at all: an attempt with a
+  retry still to come still tolerates none.
+
 ## [0.5.1] - Not released separately (ships in 0.5.2)
 
 ### Fixed

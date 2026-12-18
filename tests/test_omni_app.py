@@ -222,7 +222,11 @@ async def _run_task(resolved=RESOLVED, transform_entities=None):
     app = OmniApp()
     ctx = MagicMock()
     ctx.resolve_credential_raw_or_inline = AsyncMock(return_value=resolved)
-    entities = transform_entities or [{"typeName": "OmniV01Folder", "attributes": {}}]
+    # The map below is set, so the task fails without warehouse lineage.
+    entities = transform_entities or [
+        {"typeName": "OmniV01Folder", "attributes": {}},
+        _lineage_process(1),
+    ]
     with (
         patch.object(OmniApp, "context", ctx, create=True),
         patch("app.omni_app.ClientClass") as client_ctor,
@@ -277,8 +281,12 @@ async def test_task_output_carries_failure_counts():
     out, _, _, _ = await _run_task()
     assert out.fetch_failures == {"topic_detail": 3, "model_yaml": 0}
     assert out.forbidden_models_total == 2
-    assert [(f.type_name, f.record_count) for f in out.files] == [("OmniV01Folder", 1)]
-    assert out.entity_count == 1
+    # The lineage record goes to publish's resolvable file.
+    assert [(f.type_name, f.record_count) for f in out.files] == [
+        ("OmniV01Folder", 1),
+        ("resolvable", 1),
+    ]
+    assert out.entity_count == 2
 
 
 @pytest.mark.asyncio
@@ -591,6 +599,16 @@ def test_map_keys_that_are_not_omni_connections_are_reported():
         [_lineage_process(1)], {"typo": "default/snowflake/1"}, {"c1"}
     )
     assert len(warnings) == 1 and "typo" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_a_map_that_produced_no_lineage_fails_the_run_before_upload():
+    from application_sdk.errors import InvalidInputError
+
+    with pytest.raises(InvalidInputError) as exc:
+        await _run_task(transform_entities=[{"typeName": "OmniV01Folder", "attributes": {}}])
+    assert exc.value.field == "atlan_source_connection_map"
+    assert "no warehouse lineage was emitted" in str(exc.value)
 
 
 def test_no_map_means_no_lineage_warnings():

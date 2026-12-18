@@ -65,9 +65,27 @@ def test_the_last_attempt_tolerates_a_small_share():
 
 @respx.mock
 def test_the_last_attempt_still_fails_above_the_share():
+    # Above both 2% and the document floor of 25.
+    _mock_docs({**_ok(70), **{f"bad{i}": httpx.Response(500) for i in range(30)}})
+    with pytest.raises(OmniApiError) as exc:
+        _client().fetch_snapshot()
+    assert "25 tolerated" in str(exc.value)
+
+
+@respx.mock
+def test_the_last_attempt_tolerates_up_to_the_document_floor():
+    # 17 of 513 (3.3%) failed one real last attempt; documents are few, so a
+    # short burst of rate limiting is enough to pass 2%.
+    _mock_docs({**_ok(75), **{f"bad{i}": httpx.Response(500) for i in range(25)}})
+    snapshot = _client().fetch_snapshot()
+    assert len(snapshot["documents"]) == 100
+
+
+@respx.mock
+def test_the_document_floor_does_not_apply_to_a_strict_attempt():
     _mock_docs({**_ok(90), **{f"bad{i}": httpx.Response(500) for i in range(10)}})
     with pytest.raises(OmniApiError):
-        _client().fetch_snapshot()
+        _client().fetch_snapshot(max_transient_failure_rate=0.0)
 
 
 @respx.mock

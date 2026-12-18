@@ -262,6 +262,11 @@ _DOCUMENT_DETAIL_DEGRADE_THRESHOLD = 0.02
 # change them. These categories are judged against `max_transient_failure_rate`.
 TRANSIENT_FAILURE_RATE = 0.02
 _TRANSIENT_CATEGORIES = ("model_yaml", "override_probe", "topic_detail", "document_detail")
+# Where a rate is tolerated at all, at least this many failures in a category
+# are. Documents are few (513 on one org), so a short burst of rate limiting
+# put them over 2% (17 failures, 3.3%) and failed an otherwise complete last
+# attempt. A missed document is published again on the next run.
+_TRANSIENT_FLOOR = {"document_detail": 25}
 
 
 # `${view}` or `${view.field}` in a tile's hand-written SQL.
@@ -436,12 +441,19 @@ class ClientClass:
         incomplete models are fetched again."""
         for category, total in totals.items():
             failed = self._transient.get(category, 0)
-            if failed and failed / max(total, 1) > max_rate:
+            if not failed:
+                continue
+            allowed = max_rate * max(total, 1)
+            if max_rate > 0:
+                # A floor only where some failures are tolerated: an attempt
+                # with a retry still to come tolerates none.
+                allowed = max(allowed, _TRANSIENT_FLOOR.get(category, 0))
+            if failed > allowed:
                 raise OmniApiError(
                     f"{category} fetch failed transiently for {failed}/{total} "
-                    f"({failed / max(total, 1):.1%} > {max_rate:.1%}). Failing the "
-                    f"attempt rather than publishing a crawl that would delete "
-                    f"the assets behind them.",
+                    f"({failed / max(total, 1):.1%}; {int(allowed)} tolerated). "
+                    f"Failing the attempt rather than publishing a crawl that "
+                    f"would delete the assets behind them.",
                     retryable=True,
                 )
 

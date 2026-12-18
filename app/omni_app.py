@@ -432,6 +432,21 @@ class OmniApp(App):
         )
         for warning in warnings:
             logger.warning("Warehouse lineage: %s", warning)
+        if input.atlan_source_connection_map and lineage_processes == 0:
+            # A map that produces nothing is a misconfiguration, and a green
+            # run hides it: warehouse lineage went missing for weeks this way.
+            # Fail before anything is uploaded, so publish changes nothing.
+            # conformance: ignore[P049] strict on purpose, see above
+            raise InvalidInputError(
+                message=(
+                    "atlan_source_connection_map is set but no warehouse lineage "
+                    "was emitted. Check that its keys are this org's Omni "
+                    "connection ids and that their views name a catalog, schema "
+                    "and table; clear the map to run without warehouse lineage. "
+                    + " ".join(warnings)
+                ),
+                field="atlan_source_connection_map",
+            )
         logger.info(
             "Warehouse lineage: %d records with %d source tables sent to publish "
             "to resolve (publish drops tables it cannot find)",
