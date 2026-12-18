@@ -4,6 +4,29 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - Unreleased
+
+### Added
+
+- **Uploads are tagged `omni-upload`.** A view on an uploaded CSV or
+  spreadsheet (`uploaded_table_name`) has no warehouse table to link to:
+  Omni may host it, and a copy uploaded to the warehouse can be a new table
+  on each edit, so lineage to it would go stale. Instead, a topic whose base
+  view or joins reach an upload (directly or through a query view), and a
+  dashboard with a topic-less tile on one, get `assetTags: ["omni-upload"]`.
+  `assetTags` is inherited from Asset, so no typedef change is needed. A
+  topic that mixes tables and uploads keeps its table lineage.
+- **Lineage for dashboard tiles without a topic.** A tile built straight on
+  a view, or on hand-written SQL, has no topic to link through, so its
+  tables were missing from lineage (149 of 2,411 tiles on one org; 88 of
+  them empty tabs). The views such a tile reads, from its `table`, its
+  `<view>.<field>` fields and the `${view}` references in its SQL, are now
+  resolved on the tile's model like a topic's, query views included, and
+  emitted as one `sources -> <dashboard>` Process per dashboard. A view its
+  model's YAML does not define (for example one that exists only in the
+  document's unsaved state) is counted in `tile_views_unresolved` and
+  logged, and gets no lineage.
+
 ## [0.5.1] - Unreleased
 
 ### Fixed

@@ -36,6 +36,11 @@ _MODEL_KINDS = {"SHARED", "WORKBOOK"}
 # RESTRICTED needs the OmniV01Scope enum value added in atlanhq/models; a
 # tenant whose enum lacks it rejects the value.
 _SCOPES = {"ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED", "RESTRICTED"}
+# Source tag on a topic or dashboard that reads an uploaded CSV or spreadsheet.
+# Uploads get no warehouse lineage (Omni may host them, and a warehouse copy
+# can be a new table on each edit), so the tag is how Atlan shows them.
+# `assetTags` is inherited from Asset, so no typedef change is needed.
+UPLOAD_TAG = "omni-upload"
 
 
 def _epoch_ms(value: Any) -> int | None:
@@ -105,6 +110,11 @@ class OmniMetadataTransformer:
         models = snapshot.get("models", [])
         topics = snapshot.get("topics", [])
         folders = snapshot.get("folders", [])
+        # {model id: {view name: {"viewSources": [...], "usesUpload"?: True}}}
+        # for the views topic-less dashboard tiles read.
+        tile_view_sources: dict[str, dict[str, Any]] = (
+            snapshot.get("tile_view_sources") or {}
+        )
         # Default to `True` (aggressive) to match `client.fetch_snapshot`'s
         # default, so a snapshot built by an older client without the flag
         # still gets the correct entity filter.
@@ -158,6 +168,13 @@ class OmniMetadataTransformer:
         # (qn -> row) map; `emitted_topic_qns` is its key set.
         chosen_topics = self._dedup_topics(topics, emitted_model_ids)
         emitted_topic_qns = set(chosen_topics.keys())
+        # Tagged if any record of the topic reads an upload, so the tag does
+        # not depend on which record the dedup happened to keep.
+        upload_topic_qns = {
+            self._topic_qn(row.get("owningModelId") or row["modelId"], row["name"])
+            for row in topics
+            if row.get("usesUpload") and row.get("modelId") and row.get("name")
+        } & emitted_topic_qns
 
         # Order models parent-first so Atlan's publisher — which commits in
         # batches of 20 and resolves `omniV01BaseModel` as it goes — always has
@@ -169,9 +186,11 @@ class OmniMetadataTransformer:
 
         entities: list[dict[str, Any]] = []
         entities.extend(self._models(ordered_models, emitted_model_ids))
-        entities.extend(self._topics_from_chosen(chosen_topics))
+        entities.extend(self._topics_from_chosen(chosen_topics, upload_topic_qns))
         entities.extend(self._folders(folders))
-        entities.extend(self._documents(documents, emitted_folder_ids))
+        entities.extend(
+            self._documents(documents, emitted_folder_ids, tile_view_sources)
+        )
         entities.extend(
             self._processes_topic_to_document(documents, topic_owner, emitted_topic_qns)
         )
@@ -182,6 +201,24 @@ class OmniMetadataTransformer:
                 connection_to_database,
                 emitted_topic_qns,
             )
+        )
+        entities.extend(
+            self._processes_source_to_document(
+                documents,
+                tile_view_sources,
+                model_to_connection,
+                connection_to_database,
+            )
+        )
+        logger.info(
+            "uploads: %s topic(s) and %s dashboard(s) tagged %r",
+            len(upload_topic_qns),
+            sum(
+                1 for d in documents
+                if d.get("identifier")
+                and self._document_uses_upload(d, tile_view_sources)
+            ),
+            UPLOAD_TAG,
         )
         return entities
 
@@ -487,6 +524,7 @@ class OmniMetadataTransformer:
     def _topics_from_chosen(
         self,
         chosen: dict[str, dict[str, Any]],
+        upload_qns: set[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Emit OmniV01Topic entities from the deduped canonical map."""
         entities: list[dict[str, Any]] = []
@@ -505,6 +543,8 @@ class OmniMetadataTransformer:
             description = row.get("description")
             if description:
                 attrs["description"] = description
+            if qn in upload_qns:
+                attrs["assetTags"] = [UPLOAD_TAG]
 
             entities.append(
                 {
@@ -562,10 +602,33 @@ class OmniMetadataTransformer:
             )
         return entities
 
+    @staticmethod
+    def _tile_view_entries(
+        doc: dict[str, Any], tile_view_sources: dict[str, dict[str, Any]]
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """(tile model id, resolution) for each view a topic-less tile reads.
+        A view the model pass could not resolve is left out."""
+        entries = []
+        for tile in doc.get("tileViews") or []:
+            model_id = str(tile.get("modelId") or "")
+            entry = (tile_view_sources.get(model_id) or {}).get(tile.get("viewName"))
+            if entry is not None:
+                entries.append((model_id, entry))
+        return entries
+
+    def _document_uses_upload(
+        self, doc: dict[str, Any], tile_view_sources: dict[str, dict[str, Any]]
+    ) -> bool:
+        return any(
+            entry.get("usesUpload")
+            for _, entry in self._tile_view_entries(doc, tile_view_sources)
+        )
+
     def _documents(
         self,
         records: list[dict[str, Any]],
         emitted_folder_ids: set[str],
+        tile_view_sources: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         entities: list[dict[str, Any]] = []
         for row in records:
@@ -604,6 +667,8 @@ class OmniMetadataTransformer:
             source_owners = self._source_owners(owner_source)
             if source_owners:
                 attrs["sourceOwners"] = source_owners
+            if tile_view_sources and self._document_uses_upload(row, tile_view_sources):
+                attrs["assetTags"] = [UPLOAD_TAG]
 
             rel_attrs: dict[str, Any] = {}
             folder_id = folder.get("id")
@@ -723,34 +788,12 @@ class OmniMetadataTransformer:
             connection_id = model_to_connection.get(model_id)
             if not connection_id:
                 continue
-            atlan_source_qn = self.atlan_source_connection_map.get(connection_id)
-            if not atlan_source_qn:
-                continue
-
-            parts = atlan_source_qn.split("/")
-            connector_type = parts[1] if len(parts) >= 3 else ""
-            if not connector_type:
-                continue
-
-            fallback_db = connection_to_database.get(connection_id)
-            input_refs: list[dict[str, Any]] = []
-            seen_qns: set[str] = set()
-            for view in row.get("viewSources") or []:
-                table_name = view.get("tableName")
-                schema = view.get("schema")
-                catalog = view.get("catalog") or fallback_db
-                if not table_name or not schema or not catalog:
-                    continue
-                table_qn = f"{atlan_source_qn}/{catalog}/{schema}/{table_name}"
-                if table_qn in seen_qns:
-                    continue
-                seen_qns.add(table_qn)
-                input_refs.append(
-                    self._ars_table_ref(
-                        connector_type, atlan_source_qn, catalog, schema, table_name, table_qn
-                    )
-                )
-
+            input_refs = self._table_refs(
+                row.get("viewSources") or [],
+                connection_id,
+                connection_to_database,
+                set(),
+            )
             if not input_refs:
                 continue
 
@@ -784,6 +827,102 @@ class OmniMetadataTransformer:
                         "connectionQualifiedName": self.connection_qn,
                         "inputs": input_refs,
                         "outputs": [self._rel_ref("OmniV01Topic", topic_qn)],
+                    },
+                }
+            )
+        return entities
+
+    def _table_refs(
+        self,
+        view_sources: list[dict[str, Any]],
+        connection_id: str,
+        connection_to_database: dict[str, str],
+        seen_qns: set[str],
+    ) -> list[dict[str, Any]]:
+        """Warehouse-table refs for `view_sources` read on an Omni connection.
+
+        Empty when the connection has no `atlan_source_connection_map` entry.
+        A table already in `seen_qns` is skipped, and each new one is added.
+        """
+        atlan_source_qn = self.atlan_source_connection_map.get(connection_id)
+        if not atlan_source_qn:
+            return []
+        parts = atlan_source_qn.split("/")
+        connector_type = parts[1] if len(parts) >= 3 else ""
+        if not connector_type:
+            return []
+        fallback_db = connection_to_database.get(connection_id)
+        refs: list[dict[str, Any]] = []
+        for view in view_sources:
+            table_name = view.get("tableName")
+            schema = view.get("schema")
+            catalog = view.get("catalog") or fallback_db
+            if not table_name or not schema or not catalog:
+                continue
+            table_qn = f"{atlan_source_qn}/{catalog}/{schema}/{table_name}"
+            if table_qn in seen_qns:
+                continue
+            seen_qns.add(table_qn)
+            refs.append(
+                self._ars_table_ref(
+                    connector_type, atlan_source_qn, catalog, schema, table_name, table_qn
+                )
+            )
+        return refs
+
+    def _processes_source_to_document(
+        self,
+        documents: list[dict[str, Any]],
+        tile_view_sources: dict[str, dict[str, Any]],
+        model_to_connection: dict[str, str],
+        connection_to_database: dict[str, str],
+    ) -> list[dict[str, Any]]:
+        """Emit one Process per document for warehouse tables its topic-less
+        tiles read directly (a view, or `${view}` refs in hand-written SQL).
+
+        Tiles that go through a topic get lineage from the topic instead
+        (source -> topic -> document), so they are not repeated here.
+        """
+        if not self.atlan_source_connection_map or not tile_view_sources:
+            return []
+        entities: list[dict[str, Any]] = []
+        for doc in documents:
+            identifier = doc.get("identifier")
+            if not identifier:
+                continue
+            seen_qns: set[str] = set()
+            input_refs: list[dict[str, Any]] = []
+            for model_id, entry in self._tile_view_entries(doc, tile_view_sources):
+                connection_id = model_to_connection.get(model_id)
+                if not connection_id:
+                    continue
+                input_refs.extend(
+                    self._table_refs(
+                        entry.get("viewSources") or [],
+                        connection_id,
+                        connection_to_database,
+                        seen_qns,
+                    )
+                )
+            if not input_refs:
+                continue
+            doc_label = doc.get("name") or identifier
+            entities.append(
+                {
+                    "typeName": "Process",
+                    "attributes": {
+                        "qualifiedName": (
+                            f"{self.connection_qn}/process/source/document/{identifier}"
+                        ),
+                        "name": f"sources -> {doc_label}",
+                        "connectorName": "omni",
+                        "connectionQualifiedName": self.connection_qn,
+                        # On `attributes` for the publish-time resolver, as
+                        # in `_processes_source_to_topic`.
+                        "inputs": input_refs,
+                        "outputs": [
+                            self._rel_ref("OmniV01Document", self._document_qn(identifier))
+                        ],
                     },
                 }
             )

@@ -51,6 +51,8 @@ def _org(seed: int) -> dict:
                 "baseViewName": f"{sid}_v0",
                 "viewSources": _views(rng, f"{sid}{t}"),
             }
+            if rng.random() < 0.2:
+                row["usesUpload"] = True
             shared[sid].append(row)
             topics.append(row)
     workbooks = []
@@ -73,8 +75,11 @@ def _org(seed: int) -> dict:
                 row["owningModelId"] = wid
                 row["label"] = f"{wid} override"
             elif roll < 0.2:
-                # Inherited topic whose view the workbook re-points.
+                # Inherited topic whose view the workbook re-points, possibly
+                # onto (or off) an upload.
                 row["viewSources"] = _views(rng, f"{wid}x")
+                if rng.random() < 0.5:
+                    row["usesUpload"] = not row.get("usesUpload")
             topics.append(row)
         if rng.random() < 0.1:
             # Two files with the same stem in one model.

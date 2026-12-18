@@ -7,6 +7,7 @@ from datetime import datetime
 from functools import partial
 import hashlib
 import random
+import re
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -239,6 +240,9 @@ _STATS_CATEGORIES = (
     "topic_copies_dropped",
     # Views a query view names that are not in the model's YAML.
     "query_view_sources_unresolved",
+    # Views a topic-less dashboard tile queries that are not in its model's
+    # YAML (e.g. defined only in the document's unsaved workbook state).
+    "tile_views_unresolved",
 )
 
 # If more than this fraction of model-YAML fetches fail, abort after the
@@ -258,6 +262,10 @@ _DOCUMENT_DETAIL_DEGRADE_THRESHOLD = 0.02
 # change them. These categories are judged against `max_transient_failure_rate`.
 TRANSIENT_FAILURE_RATE = 0.02
 _TRANSIENT_CATEGORIES = ("model_yaml", "override_probe", "topic_detail", "document_detail")
+
+
+# `${view}` or `${view.field}` in a tile's hand-written SQL.
+_SQL_VIEW_REF = re.compile(r"\$\{\s*([A-Za-z0-9_]+)\s*[.}]")
 
 
 def _resolve_view(
@@ -350,6 +358,9 @@ class ClientClass:
         # re-raise and swallow repeatedly on identical junk.
         self._yaml_parse_cache: dict[str, Any] = {}
         self._yaml_parse_cache_lock = threading.Lock()
+        # {model id: view names} that topic-less dashboard tiles read, filled
+        # after the document pass and resolved during the model pass.
+        self._tile_views_wanted: dict[str, set[str]] = {}
         # The failures the model being crawled on this thread has caused, so
         # each finished model can be reported with its own share of the run's
         # tallies (see `_crawl_model`). Unset outside the model pass.
@@ -456,11 +467,15 @@ class ClientClass:
         self._model_tally.failures = {}
         self._model_tally.forbidden = None
         self._model_tally.complete = True
+        self._model_tally.tile_views = {}
         try:
             topics = self._fetch_topics_for_model(model)
             return {
                 "model_id": str(model.get("id") or ""),
                 "topics": topics,
+                # What the views topic-less tiles read on this model resolve
+                # to, so a resumed attempt replays them with the topics.
+                "tile_views": self._model_tally.tile_views,
                 "failures": dict(self._model_tally.failures),
                 "forbidden": self._model_tally.forbidden,
                 # Only a complete model is restored on resume: one that lost
@@ -471,6 +486,7 @@ class ClientClass:
             self._model_tally.failures = None
             self._model_tally.forbidden = None
             self._model_tally.complete = True
+            self._model_tally.tile_views = None
 
     def _replay_finished_model(self, report: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
         """Restore a model finished by an earlier attempt: its tallies, its
@@ -901,6 +917,7 @@ class ClientClass:
         # Aliases ride in the same payload, so resolve them locally rather than
         # falling back to the topic API for every aliased join.
         view_aliases = self._view_aliases_from_payload(files, parse=self._parse_yaml_cached)
+        self._resolve_tile_views(model_id, views, view_aliases)
         for file_name, file_content in files.items():
             if not file_name.endswith(".topic"):
                 continue
@@ -993,6 +1010,51 @@ class ClientClass:
             topic.update(detail)
             topics.append(topic)
         return topics
+
+    def _resolve_tile_views(
+        self,
+        model_id: Any,
+        views: dict[str, dict[str, Any]],
+        aliases: dict[str, str],
+    ) -> None:
+        """Resolve the views topic-less tiles read on this model.
+
+        Each becomes `{"viewSources": [...]}` like a topic's, plus
+        `"usesUpload": True` when it is, or is built on, an upload. A view the
+        YAML does not define is counted and left out, so its tile gets no
+        lineage rather than a guessed one.
+        """
+        wanted = self._tile_views_wanted.get(str(model_id))
+        tally = getattr(self._model_tally, "tile_views", None)
+        if not wanted or tally is None:
+            return
+        for name in sorted(wanted):
+            view = _resolve_view(views, aliases, name)
+            if not isinstance(view, dict):
+                self._stats["tile_views_unresolved"] += 1
+                logger.warning(
+                    "dashboard tile view %r is not defined in model %s's YAML; "
+                    "its tiles get no warehouse lineage.",
+                    name,
+                    model_id,
+                )
+                continue
+            uploads: list[str] = []
+            sources = self._tables_behind_view(name, view, views, aliases, uploads=uploads)
+            entry: dict[str, Any] = {
+                "viewSources": [
+                    {
+                        "viewName": source_name,
+                        "tableName": source["table_name"],
+                        "schema": source.get("schema"),
+                        "catalog": source.get("catalog"),
+                    }
+                    for source_name, source in sources
+                ]
+            }
+            if uploads:
+                entry["usesUpload"] = True
+            tally[name] = entry
 
     @staticmethod
     def _topic_file_hashes(files: dict[str, Any]) -> dict[str, str]:
@@ -1421,13 +1483,14 @@ class ClientClass:
             self._warn_unresolved(context, dedupe_key, tuple(unresolved))
             return None
         listed: set[str] = set()
+        uploads: list[str] = []
         for view_name in ordered:
             view = _resolve_view(views, aliases, view_name)
             # A view with no `table_name` has no physical table of its own. A
             # query view (`query:` block) is built on other views, so trace it
             # to theirs; any other such view (`sql:`, derived) is skipped.
             for source_name, source in self._tables_behind_view(
-                view_name, view, views, aliases
+                view_name, view, views, aliases, uploads=uploads
             ):
                 if source_name in listed:
                     continue
@@ -1443,7 +1506,7 @@ class ClientClass:
         base_view = (
             _resolve_view(views, aliases, base_view_name) or {}
         ) if base_view_name else {}
-        return {
+        detail = {
             "sourceTableName": base_view.get("table_name"),
             "sourceSchema": base_view.get("schema"),
             "sourceCatalog": base_view.get("catalog"),
@@ -1452,6 +1515,10 @@ class ClientClass:
             "measureNames": [],
             "viewSources": view_sources,
         }
+        # Only when true, so a topic without uploads keeps its record shape.
+        if uploads:
+            detail["usesUpload"] = True
+        return detail
 
     def _tables_behind_view(
         self,
@@ -1461,6 +1528,7 @@ class ClientClass:
         aliases: dict[str, str],
         depth: int = 0,
         seen: set[int] | None = None,
+        uploads: list[str] | None = None,
     ) -> list[tuple[str, dict[str, Any]]]:
         """The views with a physical table that `view` reads, as (name, view).
 
@@ -1471,7 +1539,16 @@ class ClientClass:
         counted in `query_view_sources_unresolved` and left out: the topic API
         does not trace query views either, so falling back would not find it.
         A `sql:` query view would need its SQL parsed and is skipped.
+
+        An uploaded CSV or spreadsheet (`uploaded_table_name`) has no table we
+        link to: Omni may host it, and a warehouse copy is a new table on each
+        edit on some connections, so lineage to it would go stale. Its name is
+        appended to `uploads` instead, so the asset can be flagged.
         """
+        if view.get("uploaded_table_name"):
+            if uploads is not None:
+                uploads.append(view_name)
+            return []
         if view.get("table_name"):
             return [(view_name, view)]
         query = view.get("query")
@@ -1497,7 +1574,9 @@ class ClientClass:
                 self._stats["query_view_sources_unresolved"] += 1
                 continue
             found.extend(
-                self._tables_behind_view(name, source, views, aliases, depth + 1, seen)
+                self._tables_behind_view(
+                    name, source, views, aliases, depth + 1, seen, uploads
+                )
             )
         return found
 
@@ -1719,18 +1798,30 @@ class ClientClass:
                 )
 
             tile_topics: list[dict[str, Any]] = []
+            tile_views: list[dict[str, Any]] = []
             seen: set[tuple[str, str]] = set()
+            seen_views: set[tuple[str, str]] = set()
             for presentation in detail.get("queryPresentations") or []:
                 if not isinstance(presentation, dict):
                     continue
                 topic_name = presentation.get("topicName")
-                if not topic_name:
-                    continue
                 inner_query = presentation.get("query") or {}
-                model_id = (
-                    inner_query.get("modelId") if isinstance(inner_query, dict) else None
-                ) or doc_model_id
+                if not isinstance(inner_query, dict):
+                    inner_query = {}
+                model_id = inner_query.get("modelId") or doc_model_id
                 if not model_id:
+                    continue
+                if not topic_name:
+                    # A tile built straight on a view, or on hand-written SQL,
+                    # has no topic to link through. Keep the views it reads so
+                    # the model pass can resolve them to tables or uploads.
+                    for view_name in self._tile_view_names(inner_query):
+                        view_key = (str(model_id), view_name)
+                        if view_key not in seen_views:
+                            seen_views.add(view_key)
+                            tile_views.append(
+                                {"modelId": model_id, "viewName": view_name}
+                            )
                     continue
                 key = (model_id, topic_name)
                 if key not in seen:
@@ -1740,6 +1831,7 @@ class ClientClass:
             return {
                 "modelId": doc_model_id,
                 "tileTopics": tile_topics,
+                "tileViews": tile_views,
             }
         except Exception as exc:
             self._swallow(
@@ -1748,6 +1840,26 @@ class ClientClass:
                 exc,
             )
             return {}
+
+    @staticmethod
+    def _tile_view_names(query: dict[str, Any]) -> list[str]:
+        """Views a topic-less tile's query reads, in first-seen order.
+
+        From the query's `table`, each `<view>.<field>` in `fields`, and each
+        `${view}` / `${view.field}` reference in hand-written SQL, which names
+        Omni views rather than warehouse tables.
+        """
+        names: list[str] = []
+        table = query.get("table")
+        if isinstance(table, str) and table:
+            names.append(table)
+        for field in query.get("fields") or []:
+            if isinstance(field, str) and "." in field:
+                names.append(field.split(".", 1)[0])
+        sql = query.get("userEditedSQL")
+        if isinstance(sql, str) and sql:
+            names.extend(_SQL_VIEW_REF.findall(sql))
+        return list(dict.fromkeys(n for n in names if n))
 
     @staticmethod
     def _is_workbook_without_content(
@@ -1809,6 +1921,7 @@ class ClientClass:
         self._forbidden_model_scopes = []
         self._forbidden_permanent = 0
         self._yaml_parse_cache = {}
+        self._tile_views_wanted = {}
         connections = self.list_connections()
         logger.info("fetch_snapshot: %s connections", len(connections))
 
@@ -1865,6 +1978,12 @@ class ClientClass:
                     logger.info(
                         "fetch_snapshot progress: docs %s/%s", done_docs, total_docs
                     )
+
+        for doc in documents:
+            for tile in doc.get("tileViews") or []:
+                self._tile_views_wanted.setdefault(str(tile["modelId"]), set()).add(
+                    tile["viewName"]
+                )
 
         # Drop content-less workbook models before the YAML fan-out. Every
         # model still lands in `models` (so `model_to_connection` and the
@@ -1945,10 +2064,16 @@ class ClientClass:
         )
         finished = resume or {}
         to_crawl: list[dict[str, Any]] = []
+        # {model id: {view name: resolution}} for topic-less tiles. A resumed
+        # report covers the views wanted when it was written; a tile added
+        # since then gets its lineage on the next run.
+        tile_view_sources: dict[str, dict[str, Any]] = {}
         for m in topic_models:
             report = finished.get(str(m.get("id") or ""))
             if report is not None and report.get("complete"):
                 collector.extend(self._replay_finished_model(report))
+                if report.get("tile_views"):
+                    tile_view_sources[str(report["model_id"])] = report["tile_views"]
             else:
                 to_crawl.append(m)
         total_models = len(topic_models)
@@ -1964,6 +2089,8 @@ class ClientClass:
             for future in as_completed(model_futures):
                 report = future.result()
                 collector.extend(report["topics"])
+                if report.get("tile_views"):
+                    tile_view_sources[report["model_id"]] = report["tile_views"]
                 if on_model_done is not None:
                     on_model_done(report)
                 done_models += 1
@@ -2109,6 +2236,7 @@ class ClientClass:
             # Owners of the (modelId, topic) pairs tiles reference, including
             # pairs whose record was a dropped copy.
             "topic_owner": collector.tile_owner,
+            "tile_view_sources": tile_view_sources,
             "document_model_ids": document_model_ids,
             # Threaded to the transformer so its entity filter matches the
             # client's YAML pre-filter. Without this the transformer would
