@@ -299,9 +299,15 @@ def section_red_flags(entities: list[dict[str, Any]]) -> list[str]:
     for e in entities:
         if e.get("typeName") != "Process":
             continue
-        rel = e.get("relationshipAttributes", {})
-        if not rel.get("inputs") or not rel.get("outputs"):
-            bad_processes.append(e["attributes"].get("qualifiedName"))
+        # Warehouse-lineage Processes carry their I/O on `attributes`, where
+        # publish's resolver patches the ARS refs; the others on
+        # `relationshipAttributes`.
+        rel = e.get("relationshipAttributes") or {}
+        attrs = e.get("attributes") or {}
+        inputs = rel.get("inputs") or attrs.get("inputs")
+        outputs = rel.get("outputs") or attrs.get("outputs")
+        if not inputs or not outputs:
+            bad_processes.append(attrs.get("qualifiedName"))
     if bad_processes:
         issues.append(
             f"{len(bad_processes)} Process entities have no inputs or outputs"

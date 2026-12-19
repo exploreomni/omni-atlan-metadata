@@ -34,3 +34,18 @@ def _task_execution_context(monkeypatch):
     from application_sdk.app.base import App
 
     monkeypatch.setattr(App, "_task_context", _InlineTaskContext())
+
+
+@pytest.fixture(autouse=True)
+def _fresh_host_rate_limiters():
+    """Each test starts with no per-host rate limiter.
+
+    The limiter is shared per host and keeps the strictest rpm it has seen, so
+    a test that sets a low rpm otherwise throttles every later test on the same
+    host for the rest of the session (one test took 22 minutes in the suite and
+    10 seconds alone)."""
+    from app import client
+
+    with client._HOST_RATE_LIMITERS_LOCK:
+        client._HOST_RATE_LIMITERS.clear()
+    yield

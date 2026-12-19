@@ -261,6 +261,12 @@ _DOCUMENT_DETAIL_DEGRADE_THRESHOLD = 0.02
 # permanent 403, an unparseable payload) are tolerated: re-fetching cannot
 # change them. These categories are judged against `max_transient_failure_rate`.
 TRANSIENT_FAILURE_RATE = 0.02
+# Listings get a longer 429 ladder than per-object fetches. A failed model or
+# document fetch is tallied and fetched again on resume, but a failed listing
+# fails the whole attempt: one did, 2.5 minutes in, after 1+2+4s of backoff
+# against Omni's per-minute limit. 1+2+4+8+16+30+30s spans more than a minute.
+_LISTING_RATE_LIMIT_RETRIES = 7
+_RATE_LIMIT_BACKOFF_CAP_SECONDS = 30
 _TRANSIENT_CATEGORIES = ("model_yaml", "override_probe", "topic_detail", "document_detail")
 # Where a rate is tolerated at all, at least this many failures in a category
 # are. Documents are few (513 on one org), so a short burst of rate limiting
@@ -578,8 +584,13 @@ class ClientClass:
             raise OmniApiError("Omni client is not initialized. Call load_credentials first.")
         return self._http_client
 
-    def _get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        max_rate_limit_retries = 3
+    def _get_json(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        rate_limit_retries: int = 3,
+    ) -> dict[str, Any]:
+        max_rate_limit_retries = rate_limit_retries
         max_server_error_retries = 2
 
         # `attempt` counts backoff retries (rate limit / 5xx / network). The
@@ -683,12 +694,13 @@ class ClientClass:
                     # Honor Retry-After if Omni sends it; else fall back to
                     # jittered exponential backoff.
                     retry_after = response.headers.get("Retry-After")
+                    backoff = min(2**attempt, _RATE_LIMIT_BACKOFF_CAP_SECONDS)
                     try:
                         delay = float(retry_after) if retry_after else (
-                            (2**attempt) + random.uniform(0.0, 0.5)
+                            backoff + random.uniform(0.0, 0.5)
                         )
                     except ValueError:
-                        delay = (2**attempt) + random.uniform(0.0, 0.5)
+                        delay = backoff + random.uniform(0.0, 0.5)
                     logger.warning(
                         "Omni rate limit hit for %s. Retrying in %.2fs (attempt %s/%s, "
                         "retry_after=%r).",
@@ -727,7 +739,9 @@ class ClientClass:
             )
 
     def list_connections(self) -> list[dict[str, Any]]:
-        data = self._get_json("/v1/connections")
+        data = self._get_json(
+            "/v1/connections", rate_limit_retries=_LISTING_RATE_LIMIT_RETRIES
+        )
         return data.get("connections", []) or []
 
     def list_models(
@@ -744,19 +758,25 @@ class ClientClass:
         # is the default so a new model kind can never be silently dropped.
         if model_kind:
             params["modelKind"] = model_kind
-        return self._get_json("/v1/models", params=params)
+        return self._get_json(
+            "/v1/models", params=params, rate_limit_retries=_LISTING_RATE_LIMIT_RETRIES
+        )
 
     def list_folders(self, page_size: int = 50, cursor: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {"pageSize": page_size, "include": "labels,_count"}
         if cursor:
             params["cursor"] = cursor
-        return self._get_json("/v1/folders", params=params)
+        return self._get_json(
+            "/v1/folders", params=params, rate_limit_retries=_LISTING_RATE_LIMIT_RETRIES
+        )
 
     def list_documents(self, page_size: int = 50, cursor: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {"pageSize": page_size, "include": "labels,_count"}
         if cursor:
             params["cursor"] = cursor
-        return self._get_json("/v1/documents", params=params)
+        return self._get_json(
+            "/v1/documents", params=params, rate_limit_retries=_LISTING_RATE_LIMIT_RETRIES
+        )
 
     def get_model_yaml(self, model_id: str, mode: str = "combined") -> dict[str, Any]:
         return self._get_json(f"/v1/models/{model_id}/yaml", params={"mode": mode})
@@ -2098,43 +2118,52 @@ class ClientClass:
             )
         with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
             model_futures = [executor.submit(self._crawl_model, m) for m in to_crawl]
-            for future in as_completed(model_futures):
-                report = future.result()
-                collector.extend(report["topics"])
-                if report.get("tile_views"):
-                    tile_view_sources[report["model_id"]] = report["tile_views"]
-                if on_model_done is not None:
-                    on_model_done(report)
-                done_models += 1
-                if done_models % 5 == 0 or done_models == total_models:
-                    # Failure tallies ride the progress line. The end-of-pass
-                    # `fetch_snapshot failures:` summary below is never reached
-                    # by a run that times out mid-pass — which is exactly the
-                    # run whose failure counts you need.
-                    logger.info(
-                        "fetch_snapshot progress: models %s/%s, topics_so_far=%s "
-                        "(kept=%s), "
-                        "topic_detail_cached=%s, topic_detail_404_keys_cached=%s, "
-                        "topic_detail_probe_b_skipped=%s, topic_unresolved_views=%s, "
-                        "ambiguous_view_names=%s, "
-                        "failures=(model_yaml=%s, model_yaml_forbidden=%s, "
-                        "topic_detail=%s, document_detail=%s, "
-                        "document_detail_not_found=%s)",
-                        done_models,
-                        total_models,
-                        collector.records,
-                        len(collector.rows),
-                        len(self._topic_detail_cache),
-                        self._stats['topic_detail_404_keys_cached'],
-                        self._stats['topic_detail_probe_b_skipped'],
-                        self._stats['topic_unresolved_views'],
-                        self._stats['ambiguous_view_names'],
-                        self._failures['model_yaml'],
-                        self._failures['model_yaml_forbidden'],
-                        self._failures['topic_detail'],
-                        self._failures['document_detail'],
-                        self._failures['document_detail_not_found'],
-                    )
+            try:
+                for future in as_completed(model_futures):
+                    report = future.result()
+                    collector.extend(report["topics"])
+                    if report.get("tile_views"):
+                        tile_view_sources[report["model_id"]] = report["tile_views"]
+                    if on_model_done is not None:
+                        on_model_done(report)
+                    done_models += 1
+                    if done_models % 5 == 0 or done_models == total_models:
+                        # Failure tallies ride the progress line. The end-of-pass
+                        # `fetch_snapshot failures:` summary below is never reached
+                        # by a run that times out mid-pass — which is exactly the
+                        # run whose failure counts you need.
+                        logger.info(
+                            "fetch_snapshot progress: models %s/%s, topics_so_far=%s "
+                            "(kept=%s), "
+                            "topic_detail_cached=%s, topic_detail_404_keys_cached=%s, "
+                            "topic_detail_probe_b_skipped=%s, topic_unresolved_views=%s, "
+                            "ambiguous_view_names=%s, "
+                            "failures=(model_yaml=%s, model_yaml_forbidden=%s, "
+                            "topic_detail=%s, document_detail=%s, "
+                            "document_detail_not_found=%s)",
+                            done_models,
+                            total_models,
+                            collector.records,
+                            len(collector.rows),
+                            len(self._topic_detail_cache),
+                            self._stats['topic_detail_404_keys_cached'],
+                            self._stats['topic_detail_probe_b_skipped'],
+                            self._stats['topic_unresolved_views'],
+                            self._stats['ambiguous_view_names'],
+                            self._failures['model_yaml'],
+                            self._failures['model_yaml_forbidden'],
+                            self._failures['topic_detail'],
+                            self._failures['document_detail'],
+                            self._failures['document_detail_not_found'],
+                        )
+            except BaseException:
+                # A model that raised stops the pass now. Without this, leaving
+                # the `with` waits for every queued model: one attempt kept
+                # crawling for 2h48m after a failure, and threw the results away
+                # because only reports consumed above reach the checkpoint.
+                for pending in model_futures:
+                    pending.cancel()
+                raise
 
         # Threshold check: abort BEFORE the transformer runs if the model pass
         # lost too much. Prior behaviour was to swallow every failure silently

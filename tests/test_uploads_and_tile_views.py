@@ -13,7 +13,7 @@ import respx
 from app.client import ClientClass
 from app.transformer import UPLOAD_TAG, OmniMetadataTransformer
 
-BASE = "https://test.omniapp.co/api"
+BASE = "https://uploads-test.omniapp.co/api"
 CREDS = {"omni_base_url": BASE, "omni_api_token": "tok-test"}
 EPOCH = "1700000000000"
 SOURCE_MAP = {"c1": "default/snowflake/1700000001"}

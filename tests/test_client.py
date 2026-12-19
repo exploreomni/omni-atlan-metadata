@@ -1553,12 +1553,13 @@ def test_403_recheck_that_returns_429_takes_the_rate_limit_ladder(monkeypatch):
     assert route.call_count == 3
 
     # And a 429 ladder that never clears still ends retryable, never forbidden.
-    route.side_effect = [httpx.Response(403)] + [httpx.Response(429)] * 4
+    # Listings take the long ladder (_LISTING_RATE_LIMIT_RETRIES = 7).
+    route.side_effect = [httpx.Response(403)] + [httpx.Response(429)] * 8
     with pytest.raises(OmniApiError) as excinfo:
         client.list_connections()
     assert not isinstance(excinfo.value, OmniForbiddenError)
     assert excinfo.value.retryable is True
-    assert route.call_count == 3 + 5  # 403, then 1 + 3 retries of 429
+    assert route.call_count == 3 + 9  # 403, then 1 + 7 retries of 429
 
 
 @respx.mock

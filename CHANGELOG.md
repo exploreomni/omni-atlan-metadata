@@ -44,6 +44,25 @@ released on their own, so this release carries all three.
   floor applies only where a share is tolerated at all: an attempt with a
   retry still to come still tolerates none.
 
+### Fixed
+
+Found by a local end-to-end run of the full partners org through the v3
+runtime, with a failure forced on the first attempt:
+
+- **A model that raises stops the model pass at once.** Leaving the worker
+  pool waited for every queued model, so the failed attempt kept crawling
+  for 2h48m and then discarded that work: only reports already consumed reach
+  the checkpoint. Queued models are now cancelled.
+- **Listings ride out a minute of rate limiting.** A failed listing fails the
+  whole attempt, and the retry after the forced failure did so 2.5 minutes in,
+  after 1+2+4s of backoff against Omni's per-minute limit. The model, folder,
+  document and connection listings now retry up to 7 times (backoff capped at
+  30s, about 90s in all). Per-object fetches keep the short ladder: a failed
+  model or document is fetched again on resume.
+- **The dry-run validator reads warehouse-lineage I/O from `attributes`.**
+  It flagged every source Process as having no inputs, because publish's
+  resolver needs them on `attributes` rather than `relationshipAttributes`.
+
 ## [0.5.1] - Not released separately (ships in 0.5.2)
 
 ### Fixed
