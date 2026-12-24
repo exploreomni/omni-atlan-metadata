@@ -91,6 +91,7 @@ CRAWL_RETRY_MAX_INTERVAL_SECONDS = 5 * 60
 def current_attempt() -> int:
     """This task attempt's number, 1-based; 1 outside a running task."""
     try:
+        # conformance: ignore[P004] the SDK exposes no task attempt number, and the crawl's transient-failure tolerance depends on it (none before the last attempt, 2% on it)
         from temporalio import activity
 
         return activity.info().attempt

@@ -4,7 +4,42 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.2] - Unreleased
+## [0.5.3] - Unreleased
+
+### Changed
+
+- **application-sdk 3.67.0** (from 3.55.3) and **conformance 0.68.0** (from
+  0.56.1), at Atlan's request. Conformance is at zero errors. Three new
+  findings are suppressed with their reasons: P004 (`current_attempt` reads
+  the task attempt from Temporal, which the SDK does not expose), P074 (the
+  app name `omni-app` is the one it is registered and deployed under; a rename
+  is a coordinated switch-over, FND-6332) and K034 (VPA stays recommend-only,
+  since auto-resize starved the worker mid-crawl).
+- **app-contract-toolkit 1.3.0** (from 0.37.2, below the 1.0.0 floor). The
+  credential name `atlan-connectors-omni` and the Argo package `@omni/omni`
+  move into the contract's `legacy` block, so every generated name is
+  unchanged; the manifest gains a `names` block that restates them.
+
+### Fixed
+
+Found by a local end-to-end run of the full partners org through the v3
+runtime, with a failure forced on the first attempt:
+
+- **A model that raises stops the model pass at once.** Leaving the worker
+  pool waited for every queued model, so the failed attempt kept crawling
+  for 2h48m and then discarded that work: only reports already consumed reach
+  the checkpoint. Queued models are now cancelled.
+- **Listings ride out a minute of rate limiting.** A failed listing fails the
+  whole attempt, and the retry after the forced failure did so 2.5 minutes in,
+  after 1+2+4s of backoff against Omni's per-minute limit. The model, folder,
+  document and connection listings now retry up to 7 times (backoff capped at
+  30s, about 90s in all). Per-object fetches keep the short ladder: a failed
+  model or document is fetched again on resume.
+- **The dry-run validator reads warehouse-lineage I/O from `attributes`.**
+  It flagged every source Process as having no inputs, because publish's
+  resolver needs them on `attributes` rather than `relationshipAttributes`.
+
+## [0.5.2] - 2026-12-18
 
 The first release on application-sdk v3: 0.5.0 and 0.5.1 below were not
 released on their own, so this release carries all three.
@@ -43,25 +78,6 @@ released on their own, so this release carries all three.
   share (17 of 513, 3.3%) and failed an otherwise complete last attempt. The
   floor applies only where a share is tolerated at all: an attempt with a
   retry still to come still tolerates none.
-
-### Fixed
-
-Found by a local end-to-end run of the full partners org through the v3
-runtime, with a failure forced on the first attempt:
-
-- **A model that raises stops the model pass at once.** Leaving the worker
-  pool waited for every queued model, so the failed attempt kept crawling
-  for 2h48m and then discarded that work: only reports already consumed reach
-  the checkpoint. Queued models are now cancelled.
-- **Listings ride out a minute of rate limiting.** A failed listing fails the
-  whole attempt, and the retry after the forced failure did so 2.5 minutes in,
-  after 1+2+4s of backoff against Omni's per-minute limit. The model, folder,
-  document and connection listings now retry up to 7 times (backoff capped at
-  30s, about 90s in all). Per-object fetches keep the short ladder: a failed
-  model or document is fetched again on resume.
-- **The dry-run validator reads warehouse-lineage I/O from `attributes`.**
-  It flagged every source Process as having no inputs, because publish's
-  resolver needs them on `attributes` rather than `relationshipAttributes`.
 
 ## [0.5.1] - Not released separately (ships in 0.5.2)
 

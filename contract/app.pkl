@@ -10,6 +10,7 @@ emitAppYaml = true
 // atlan.yaml is hand-maintained; see the comment at the top of that file.
 emitAtlanYaml = false
 
+// conformance: ignore[P074] FND-6332 existing app: "omni-app" is the name it is registered and deployed under; renaming is a coordinated switch-over release with Atlan
 name = "omni-app"
 displayName = "Omni"
 connector = new Connectors.Type {
@@ -18,11 +19,15 @@ connector = new Connectors.Type {
 }
 icon = "https://atlan-public.s3.eu-west-1.amazonaws.com/logos_and_icons/omni_logo.jpg"
 appId = "019e518e-7294-7ef3-8b02-2ebc1f7faaf0"
-// The credential form keeps the name the existing Omni credentials are stored
-// under, so connections created on the Argo package keep working.
-connectorConfigName = "atlan-connectors-omni"
 credentialConnectorType = "rest"
-argoPackageNames { "@omni/omni" }
+// Names the app already runs on (ADR-0026 rule 6): the credential form keeps
+// the name existing Omni credentials are stored under, and the Argo package id
+// existing connections and schedules resolve the app through. Both change only
+// in a coordinated switch-over release.
+legacy {
+  connectorConfigName = "atlan-connectors-omni"
+  argoPackageNames { "@omni/omni" }
+}
 
 // The publish node is declared here rather than through `pipeline.publish`
 // because it needs an arg the typed step does not model:

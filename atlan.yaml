@@ -51,6 +51,7 @@ deploy:
   # mid-crawl on several runs.
   vpa:
     enabled: true
+    # conformance: ignore[K034] recommend-only on purpose: an auto-resize from idle usage starved the worker mid-crawl on several runs
     updateMode: 'Off'
   env:
     ATLAN_APP_MODULE: app.omni_app:OmniApp

@@ -62,5 +62,14 @@
         "start_to_close_timeout_seconds": 259200
       }
     }
+  },
+  "names": {
+    "app": "omni-app",
+    "registered_app_name": "omni-app",
+    "step_name": "omni-app",
+    "workflow_type": "omni-app",
+    "task_queue_prefix": "atlan-omni-app",
+    "connector_config_name": "atlan-connectors-omni",
+    "persistent_name": "omni-app"
   }
 }
