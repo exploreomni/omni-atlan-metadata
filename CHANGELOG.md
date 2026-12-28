@@ -4,7 +4,17 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.3] - Unreleased
+## [0.5.4] - Unreleased
+
+### Changed
+
+- **application-sdk 3.68.0** and **conformance 0.69.0**, at Atlan's request.
+  SDK 3.68.0 no longer depends on orjson, whose 3.11.9 carried unpatched
+  CVE-2026-120506 (critical), CVE-2026-111182 (high) and CVE-2026-111189
+  (medium); conformance 0.69.0 fails a build that still ships it (D020).
+  Conformance is at zero errors; the suppressions are unchanged from 0.5.3.
+
+## [0.5.3] - 2026-12-24
 
 ### Changed
 
