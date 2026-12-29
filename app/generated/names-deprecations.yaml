@@ -1,0 +1,17 @@
+schema_version: 1
+adr: ADR-0026
+deprecations:
+- legacy_paths:
+  - connectorConfigName
+  message: '`connectorConfigName = "atlan-connectors-omni"` differs from the derived "atlan-connectors-omni-app" (ADR-0026). If the app runs on "atlan-connectors-omni" today, keep it: declare `legacy { connectorConfigName = "atlan-connectors-omni" }` and remove `connectorConfigName`. The generated output stays the same until the app''s switch-over release (ADR-0026 rule 6). Removing `connectorConfigName` without the `legacy` entry renames what the app runs on: do that only in a switch-over release, or on an app that has never been deployed.'
+- legacy_paths:
+  - argoPackageNames
+  message: '`argoPackageNames` is legacy by definition (ADR-0026 rule 6a): declare it once, as `legacy { argoPackageNames { … } }`, and remove `argoPackageNames`. The output is unchanged.'
+legacy_declared: false
+legacy: |
+  legacy {
+    argoPackageNames {
+      "@omni/omni"
+    }
+    connectorConfigName = "atlan-connectors-omni"
+  }

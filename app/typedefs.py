@@ -6,9 +6,9 @@ OmniV01Document — all extending an abstract OmniV01 supertype that itself
 extends Atlan's built-in BI supertype (Referenceable -> Asset -> Catalog ->
 BI -> OmniV01).
 
-Atlan has already seeded these typedefs on the marketplace-partner canary;
-the registration call below remains as the create-if-missing path for fresh
-tenants.
+The app does not register these: the platform provisions typedefs on each
+tenant. This module is the in-repo reference for the shapes the transformer
+emits.
 
 Notes:
 - The previously-shipped omni_connection, omni_dashboard, and omni_workbook
@@ -79,7 +79,7 @@ ENUM_DEFS: list[EnumDef] = [
     EnumDef.create(name="OmniV01DocumentType", values=["DASHBOARD", "WORKBOOK"]),
     EnumDef.create(
         name="OmniV01Scope",
-        values=["ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED"],
+        values=["ORGANIZATION", "WORKSPACE", "PRIVATE", "SHARED", "RESTRICTED"],
     ),
 ]
 
@@ -249,56 +249,3 @@ RELATIONSHIP_DEFS: list[RelationshipDef] = [
         description="OmniV01Folder contains one-to-many OmniV01Document.",
     ),
 ]
-
-
-# ---------------------------------------------------------------------------
-# Registration
-# ---------------------------------------------------------------------------
-
-
-def register_typedefs(skip_existing: bool = True) -> None:
-    """Register Omni custom typedefs with Atlan.
-
-    Creates enums, then the abstract supertype + concrete entity types, then
-    the relationship typedefs. Each type is checked for existence first so
-    that calls are idempotent on tenants where Atlan has pre-seeded the
-    typedef set (e.g. marketplace-partner.atlan.com).
-
-    Requires ATLAN_BASE_URL and ATLAN_API_KEY in the environment.
-    """
-    from application_sdk.clients.atlan import get_client
-    from application_sdk.observability.logger_adaptor import get_logger
-
-    log = get_logger(__name__)
-    client = get_client()
-
-    # Order matters: enums must exist before attributes reference them; the
-    # abstract supertype must exist before its subtypes; concrete entities
-    # must exist before relationships that reference them.
-    all_defs: list[tuple[str, object]] = []
-    all_defs.extend(("enum", d) for d in ENUM_DEFS)
-    all_defs.extend(("entity", d) for d in ENTITY_DEFS)
-    all_defs.extend(("relationship", d) for d in RELATIONSHIP_DEFS)
-
-    for kind, type_def in all_defs:
-        type_name = type_def.name
-        try:
-            client.typedef.get_by_name(type_name)
-            log.info("Omni %s typedef '%s' already registered, skipping.", kind, type_name)
-            continue
-        except Exception:
-            pass
-
-        try:
-            client.typedef.create(type_def)
-            log.info("Registered Omni %s typedef '%s'.", kind, type_name)
-        except Exception as exc:
-            if skip_existing:
-                log.warning(
-                    "Failed to register Omni %s typedef '%s': %s",
-                    kind,
-                    type_name,
-                    exc,
-                )
-            else:
-                raise

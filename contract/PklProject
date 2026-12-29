@@ -1,0 +1,7 @@
+amends "pkl:Project"
+
+dependencies {
+  ["app-contract-toolkit"] {
+    uri = "package://atlanhq.github.io/application-sdk/contracts/app-contract-toolkit@1.3.0"
+  }
+}

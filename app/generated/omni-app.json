@@ -1,0 +1,145 @@
+{
+  "id": "omni-app",
+  "name": "Omni",
+  "logo": "https://atlan-public.s3.eu-west-1.amazonaws.com/logos_and_icons/omni_logo.jpg",
+  "config": {
+    "properties": {
+      "credential-guid": {
+        "type": "string",
+        "required": false,
+        "ui": {
+          "widget": "credential",
+          "label": "Omni Credential",
+          "hidden": false,
+          "help": "",
+          "grid": 8,
+          "credentialType": "atlan-connectors-omni",
+          "isTestAuthenticationDisabled": false
+        }
+      },
+      "connection": {
+        "type": "string",
+        "required": false,
+        "ui": {
+          "widget": "connection",
+          "label": "Connection Name",
+          "hidden": false,
+          "help": "",
+          "placeholder": "omni-prod",
+          "grid": 8,
+          "connector": "omni"
+        }
+      },
+      "page_size": {
+        "type": "number",
+        "required": false,
+        "ui": {
+          "widget": "inputNumber",
+          "label": "Page size",
+          "hidden": false,
+          "help": "Records per page when calling Omni's list endpoints. Default 50.",
+          "grid": 4
+        },
+        "default": 50
+      },
+      "max_concurrency": {
+        "type": "number",
+        "required": false,
+        "ui": {
+          "widget": "inputNumber",
+          "label": "Max concurrent requests",
+          "hidden": false,
+          "help": "Concurrent workers for per-model YAML and per-document detail fetches. The rate limit below still applies. Default 10.",
+          "grid": 4
+        },
+        "default": 10
+      },
+      "rate_limit_rpm": {
+        "type": "number",
+        "required": false,
+        "ui": {
+          "widget": "inputNumber",
+          "label": "Rate limit (requests/min)",
+          "hidden": false,
+          "help": "Per-minute request cap for Omni's API. Lower it if your Omni org has a tighter limit. Default 60.",
+          "grid": 4
+        },
+        "default": 60
+      },
+      "crawl_only_content_backed_workbooks": {
+        "type": "boolean",
+        "required": false,
+        "ui": {
+          "widget": "boolean",
+          "label": "Only crawl workbooks backed by content",
+          "hidden": false,
+          "help": "Default on. Skips the temporary WORKBOOK models Omni creates for open sessions, which on a large org outnumber real workbooks 100 to 1. Turn off only if named workbooks in your org are missing from /v1/documents.",
+          "grid": 4
+        },
+        "default": true
+      },
+      "atlan_source_connection_map": {
+        "type": "string",
+        "required": false,
+        "ui": {
+          "widget": "input",
+          "label": "Atlan source-connection map (optional)",
+          "hidden": false,
+          "help": "JSON object mapping an Omni connectionId to an Atlan source-connection qualifiedName, for warehouse → Omni topic lineage. Leave empty to skip source-side lineage.",
+          "placeholder": "{\"snow-prod-uuid\": \"default/snowflake/1234567890\"}",
+          "grid": 8
+        }
+      },
+      "preflight-check": {
+        "type": "string",
+        "required": false,
+        "ui": {
+          "widget": "sageV2",
+          "label": "",
+          "hidden": false,
+          "help": "",
+          "grid": 8,
+          "config": [
+            {
+              "id": 1,
+              "name": "connection",
+              "title": "Omni connection",
+              "loaderText": "Validating the Omni base URL and API key"
+            }
+          ]
+        }
+      }
+    },
+    "steps": [
+      {
+        "title": "Credential",
+        "description": "Provide Omni API credentials",
+        "id": "credential",
+        "properties": [
+          "credential-guid"
+        ]
+      },
+      {
+        "title": "Connection",
+        "description": "Name this Omni connection",
+        "id": "connection",
+        "properties": [
+          "connection"
+        ]
+      },
+      {
+        "title": "Metadata",
+        "description": "Extraction settings",
+        "id": "metadata",
+        "properties": [
+          "page_size",
+          "max_concurrency",
+          "rate_limit_rpm",
+          "crawl_only_content_backed_workbooks",
+          "atlan_source_connection_map",
+          "preflight-check"
+        ]
+      }
+    ]
+  }
+}

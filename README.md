@@ -8,9 +8,9 @@ Atlan custom connector that crawls metadata from [Omni Analytics](https://omni.c
 - Extracts **connections**, **models**, **folders**, and **documents** (dashboards and workbooks).
 - Enumerates **topics** from each model's YAML and enriches them via `GET /v1/models/{modelId}/topic/{topicName}` to capture base-view identity, joined views, dimensions, and measures used for downstream lineage.
 - Resolves each dashboard's per-tile topics via `queryPresentations[].topicName` from the document detail API.
-- Registers Omni custom typedefs (1 abstract supertype + 4 concrete types + 3 enums + 3 relationships) in Atlan on first startup. On the canary tenant (`marketplace-partner.atlan.com`) Atlan has pre-seeded these; registration is idempotent.
+- Emits entities of the Omni custom types (1 abstract supertype + 4 concrete types + 3 enums + 3 relationships, defined in `app/typedefs.py`). The platform provisions these typedefs on each tenant; the app does not register them.
 - Emits Atlan `Process` entities for **Topic → Document** lineage and (when configured) **Source Table → Topic** lineage so the relationships render in Atlan's lineage graph.
-- Transforms extracted metadata into Atlan entities and uploads them via the Atlan Application SDK's object-store pipeline.
+- Transforms extracted metadata into Atlan entities and hands them to Atlan's publish step, which creates, updates and deletes assets so the catalog matches what Omni returned in the run.
 
 ## Asset type hierarchy
 
@@ -38,7 +38,7 @@ All entities use the standard partner-connector pattern:
 default/omni/{connection_epoch_ms}/{rest}
 ```
 
-where `{connection_epoch_ms}` is the 13-digit creation timestamp of the Atlan-side Omni Connection (operator-supplied in the workflow form). Example: `default/omni/1747156800000/model/3f24abc1.../topic/trades_enriched`.
+where `{connection_epoch_ms}` is the 13-digit creation timestamp of the Atlan-side Omni Connection, read from the connection's own qualifiedName. Example: `default/omni/1747156800000/model/3f24abc1.../topic/trades_enriched`.
 
 ### Model filtering
 
@@ -53,30 +53,56 @@ Not all Omni models are synced to Atlan:
 The connector emits Atlan `Process` entities so lineage edges render in Atlan's graph view. Two kinds:
 
 - **Topic → Document** — one Process per unique (topic, document) pair. Inputs are pulled from the document detail's `queryPresentations[].topicName`, deduped per document. `inputs: [OmniV01Topic]`, `outputs: [OmniV01Document]`. Always emitted; no extra config required.
-- **Source Table → Topic** — one Process per topic, with one input per backing view (base + joined). Each view's source table qualifiedName is built from the user-supplied `atlan_source_connection_map` plus the view's `catalog`/`schema`/`table_name` returned by the topic API. When a view has no `catalog` (single-database connectors like Postgres), the Omni connection's `database` is used as the catalog. Database-agnostic — works with Snowflake, Redshift, BigQuery, Postgres, etc. `inputs: [Table]`, `outputs: [OmniV01Topic]`. **Disabled by default**; enable by setting `atlan_source_connection_map`.
+- **Source Table → Topic** — one Process per topic, with one input per backing view (base + joined). Each input is a lookup that Atlan's publish step resolves against the warehouse connector's assets (ARS): the connector type comes from the connection named in `atlan_source_connection_map`, and the database, schema and table come from the topic API's `catalog`/`schema`/`table_name`, in the source's own case. A Table, View or MaterialisedView may match; only live assets match, and a table with no match is dropped from the edge. When a view has no `catalog` (single-database connectors like Postgres), the Omni connection's `database` is used. These Processes are written to `transformed/resolvable/`, which publish resolves first. `outputs: [OmniV01Topic]`. **Disabled by default**; enable by setting `atlan_source_connection_map`.
 
-`Process` is Atlan's built-in supertype, so no custom typedef is registered for it. If a customer's source database hasn't been crawled in Atlan, source-table Process entities are still emitted but the lineage edge will not render until the table assets exist.
+`Process` is Atlan's built-in supertype, so no custom typedef is registered for it. Every lineage Process carries the Omni `connectionQualifiedName`, so it is removed with its connection. A source-table Process whose every input misses is dropped, so lineage appears once the warehouse has been crawled into Atlan.
 
 ## App structure
 
+Built on Atlan Application SDK v3: one `App` class whose `run()` crawls Omni,
+transforms the snapshot and hands the result to the publish step.
+
 ```
-main.py                        # Application entry point
+main.py                        # Local entry point (run_dev_combined)
+contract/app.pkl               # Source of the setup form, credential form, manifest
+                               # and app.yaml; regenerate with `uv run poe generate`
+atlan.yaml                     # Hand-maintained (see the comment at its top)
 app/
-  activities.py                # Temporal workflow activities
+  omni_app.py                  # OmniApp: run() + the crawl-and-transform task
+  checkpoint.py                # Saves crawl progress so a retry resumes
+  contracts.py                 # Typed Input/Output contracts
+  credentials.py               # Normalises inbound credential shapes
+  handler.py                   # Test auth + preflight for the setup form
   client.py                    # Omni REST API client (concurrent N+1 mitigation)
-  handler.py                   # HandlerInterface implementation
   transformer.py               # Raw Omni data → Atlan entity dicts (OmniV01* shape)
-  typedefs.py                  # Enum + entity + relationship typedefs; idempotent registration
-  workflow.py                  # Temporal workflow definition
-  frontend/
-    workflow.json              # Atlan UI configuration form
+  typedefs.py                  # Reference definitions of the Omni typedefs
+  generated/                   # Generated from contract/app.pkl; do not edit
 scripts/
-  inspect_dryrun.py            # Validate local NDJSON output against the typedef contract
+  inspect_dryrun.py            # Validate NDJSON output against the typedef contract
 tests/
-  test_client.py               # Omni API client unit tests
-  test_transformer.py          # Transformer unit tests
-  test_activities.py           # Activity config-normalization tests
+  test_client.py               # Omni API client
+  test_transformer.py          # Transformer
+  test_omni_app.py             # App, contracts and credential handling
+  test_handler.py              # Test auth + preflight
+  test_resume.py               # Resuming a crawl after a failed attempt
 ```
+
+### Retries and resuming
+
+The crawl task gets up to 3 attempts of at most 8 hours each, capped at 22
+hours in total (the workflow allows 24 for the step). A retry does not start
+over. Every 2 minutes the crawl saves the models it has finished to object
+storage, under the run's `crawl-checkpoint/` prefix, and the next attempt
+restores those models instead of fetching them again. Listings and document
+details are always fetched fresh, so a model deleted between attempts is not
+restored. Only a model whose crawl was complete is restored. A model that lost
+anything to a failure a retry could fix (its YAML, a topic's detail, the
+override probe, or a 403 that may have been a burst refusal) is fetched again.
+A 403 counts as permanent only when Omni's body says the token has no
+permission.
+
+Errors that will repeat on a retry (a rejected token, a permanent 403, a bad
+request) fail the run on the first attempt.
 
 ## Local development
 
@@ -84,34 +110,23 @@ tests/
 
 - Python 3.11+
 - [uv](https://github.com/astral-sh/uv)
-- [Dapr CLI](https://docs.dapr.io/getting-started/install-dapr-cli/)
-- [Temporal CLI](https://docs.temporal.io/cli)
+- [Pkl](https://pkl-lang.org) — only to regenerate contract artifacts
 
 ### Install dependencies
 
 ```bash
-uv sync --all-extras --all-groups
-uv run poe download-components
-```
-
-### Start local dependencies (Dapr + Temporal)
-
-```bash
-uv run poe start-deps
+uv sync --all-groups
 ```
 
 ### Run the app
 
 ```bash
-uv run main.py
+uv run python main.py
 ```
 
-### Runtime URLs
-
-| Service | URL |
-|---------|-----|
-| App UI | http://localhost:8000 |
-| Temporal UI | http://localhost:8233 |
+This starts the HTTP handler and worker in one process, with an in-process
+workflow runtime and in-process secret, state and object stores. No Dapr or
+Temporal CLI is needed. The server listens on http://localhost:8000.
 
 ### Run tests
 
@@ -119,68 +134,52 @@ uv run main.py
 uv run pytest tests/ -v
 ```
 
+### Regenerate contract artifacts
+
+```bash
+uv run poe generate
+```
+
 ### Inspect a dry-run output
 
 ```bash
-python scripts/inspect_dryrun.py omni_entities.ndjson
+python scripts/inspect_dryrun.py <transformed>/OmniV01Model/result-0.json
 ```
 
 Validates that all entities match the OmniV01 typedef contract — type names, qualified-name prefix, required discriminators (`omniV01DocumentType`, `omniV01ModelKind`), Process I/O typing, and no regressions to retired snake_case type names. Exits non-zero on red flags so it can gate CI.
 
 ## Configuration
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `omni_base_url` | Yes | Omni API base URL, e.g. `https://your-org.omniapp.co/api` |
-| `omni_api_token` | Yes | Organization API key or personal access token |
-| `connection_epoch_ms` | Yes | 13-digit creation timestamp (ms) of the Atlan-side Omni Connection. Anchors every qualifiedName under `default/omni/{this_value}/...` |
-| `page_size` | Yes | Records per API page (default: `50`) |
-| `max_pages` | No | Cap on pages fetched per resource; omit to fetch all |
-| `verify_ssl` | No | Verify TLS certificates (default: `true`) |
-| `timeout_seconds` | No | HTTP request timeout in seconds (default: `30`) |
-| `max_concurrency` | No | Max in-flight per-model-YAML + per-document-detail fetches (default: `10`) |
-| `atlan_source_connection_map` | No | JSON object mapping Omni connection IDs to Atlan source-database connection qualifiedNames, e.g. `{"omni-conn-id": "default/snowflake/1700000000"}`. When set, the connector emits Source-Table → Topic lineage processes. Database-agnostic. |
-| `save_output_local` | No | Debug: also write NDJSON locally (default: `false`; hidden from the production form) |
-| `output_file` | No | Debug: path for the local NDJSON file (default: `omni_entities.ndjson`; hidden from the production form) |
+Credential (stored under `atlan-connectors-omni`):
+
+| Field | Description |
+|-------|-------------|
+| `host` | Omni API base URL, e.g. `https://your-org.omniapp.co/api` |
+| `password` | Omni organization API key |
+| `extra.verify_ssl` | Optional. TLS verification stays on unless this is explicitly `false`, `0`, `no` or `off`. |
+| `extra.timeout_seconds` | Optional HTTP timeout in seconds; blank means the default, `30`. |
+
+Setup form:
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `connection` | — | The Atlan connection; its qualifiedName anchors every asset under `default/omni/{epoch_ms}/...` |
+| `page_size` | `50` | Records per API page |
+| `max_concurrency` | `10` | Max in-flight per-model-YAML + per-document-detail fetches |
+| `rate_limit_rpm` | `60` | Per-minute request cap for Omni's API |
+| `crawl_only_content_backed_workbooks` | `true` | Skip the temporary WORKBOOK models Omni creates for open sessions. Turn off only if named workbooks are missing from `/v1/documents`. |
+| `atlan_source_connection_map` | empty | JSON object mapping Omni connection IDs to Atlan source-database connection qualifiedNames, e.g. `{"omni-conn-id": "default/snowflake/1700000000"}`. When set, the connector emits Source-Table → Topic lineage, resolved at publish time; the mapped connection supplies the warehouse connector type and scopes the lookup, so each topic links to tables in its own mapped connection. Database-agnostic. |
 
 ## Deployment to Atlan
 
-### 1. Build the Docker image
+The image builds on `registry.atlan.com/public/app-runtime-base:3`, whose CLI
+starts the app from `ATLAN_APP_MODULE` (set in the Dockerfile).
 
 ```bash
-docker build -t omni-connector:latest .
+docker build -t omni-connector .
 ```
 
-> The base image (`registry.atlan.com/public/app-runtime-base:2.8.7-6`) is pulled from Atlan's registry. Ensure your Docker daemon is authenticated:
-> ```bash
-> docker login registry.atlan.com
-> ```
-
-### 2. Push to your registry
-
-```bash
-docker tag omni-connector:latest <your-registry>/omni-connector:latest
-docker push <your-registry>/omni-connector:latest
-```
-
-### 3. Register the app in Atlan
-
-In the Atlan UI, navigate to **App Manager → Register App** and provide:
-
-- **Image**: the full image reference from step 2
-- **Environment variables** (set as Atlan secrets or env config):
-  - `ATLAN_BASE_URL` — your Atlan instance URL
-  - `ATLAN_API_KEY` — an Atlan API key with permission to create typedefs and upsert assets
-  - Object store config as required by your Atlan deployment (S3/GCS bucket, credentials)
-
-### 4. Run a test crawl
-
-Trigger the connector from the Atlan UI with `max_pages=1` to verify:
-
-1. Typedef registration succeeds on first startup (check app logs).
-2. Entities appear in the Atlan catalog under the OmniV01 types.
-3. `qualifiedName` values match `default/omni/{your_connection_epoch_ms}/...`.
-
-### 5. Schedule recurring syncs
-
-Once validated, configure a cron schedule in the Atlan workflow settings to keep the catalog in sync with Omni.
+Native execution is enabled per app Version and released one tenant at a time;
+never by setting `execution_mode` on the app itself, which applies to every
+tenant at once. A tenant still on the Argo package must stay on a v2 image: its
+template starts a workflow type this image does not register.

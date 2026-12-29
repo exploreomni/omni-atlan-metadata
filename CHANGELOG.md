@@ -4,6 +4,230 @@ All notable changes to the Omni connector are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - Unreleased
+
+### Changed
+
+- **application-sdk 3.68.0** and **conformance 0.69.0**, at Atlan's request.
+  SDK 3.68.0 no longer depends on orjson, whose 3.11.9 carried unpatched
+  CVE-2026-120506 (critical), CVE-2026-111182 (high) and CVE-2026-111189
+  (medium); conformance 0.69.0 fails a build that still ships it (D020).
+  Conformance is at zero errors; the suppressions are unchanged from 0.5.3.
+
+## [0.5.3] - 2026-12-24
+
+### Changed
+
+- **application-sdk 3.67.0** (from 3.55.3) and **conformance 0.68.0** (from
+  0.56.1), at Atlan's request. Conformance is at zero errors. Three new
+  findings are suppressed with their reasons: P004 (`current_attempt` reads
+  the task attempt from Temporal, which the SDK does not expose), P074 (the
+  app name `omni-app` is the one it is registered and deployed under; a rename
+  is a coordinated switch-over, FND-6332) and K034 (VPA stays recommend-only,
+  since auto-resize starved the worker mid-crawl).
+- **app-contract-toolkit 1.3.0** (from 0.37.2, below the 1.0.0 floor). The
+  credential name `atlan-connectors-omni` and the Argo package `@omni/omni`
+  move into the contract's `legacy` block, so every generated name is
+  unchanged; the manifest gains a `names` block that restates them.
+
+### Fixed
+
+Found by a local end-to-end run of the full partners org through the v3
+runtime, with a failure forced on the first attempt:
+
+- **A model that raises stops the model pass at once.** Leaving the worker
+  pool waited for every queued model, so the failed attempt kept crawling
+  for 2h48m and then discarded that work: only reports already consumed reach
+  the checkpoint. Queued models are now cancelled.
+- **Listings ride out a minute of rate limiting.** A failed listing fails the
+  whole attempt, and the retry after the forced failure did so 2.5 minutes in,
+  after 1+2+4s of backoff against Omni's per-minute limit. The model, folder,
+  document and connection listings now retry up to 7 times (backoff capped at
+  30s, about 90s in all). Per-object fetches keep the short ladder: a failed
+  model or document is fetched again on resume.
+- **The dry-run validator reads warehouse-lineage I/O from `attributes`.**
+  It flagged every source Process as having no inputs, because publish's
+  resolver needs them on `attributes` rather than `relationshipAttributes`.
+
+## [0.5.2] - 2026-12-18
+
+The first release on application-sdk v3: 0.5.0 and 0.5.1 below were not
+released on their own, so this release carries all three.
+
+### Added
+
+- **Uploads are tagged `omni-upload`.** A view on an uploaded CSV or
+  spreadsheet (`uploaded_table_name`) has no warehouse table to link to:
+  Omni may host it, and a copy uploaded to the warehouse can be a new table
+  on each edit, so lineage to it would go stale. Instead, a topic whose base
+  view or joins reach an upload (directly or through a query view), and a
+  dashboard with a topic-less tile on one, get `assetTags: ["omni-upload"]`.
+  `assetTags` is inherited from Asset, so no typedef change is needed. A
+  topic that mixes tables and uploads keeps its table lineage.
+- **Lineage for dashboard tiles without a topic.** A tile built straight on
+  a view, or on hand-written SQL, has no topic to link through, so its
+  tables were missing from lineage (149 of 2,411 tiles on one org; 88 of
+  them empty tabs). The views such a tile reads, from its `table`, its
+  `<view>.<field>` fields and the `${view}` references in its SQL, are now
+  resolved on the tile's model like a topic's, query views included, and
+  emitted as one `sources -> <dashboard>` Process per dashboard. A view its
+  model's YAML does not define (for example one that exists only in the
+  document's unsaved state) is counted in `tile_views_unresolved` and
+  logged, and gets no lineage.
+
+### Changed
+
+- **A source map that produces no warehouse lineage fails the run.** When
+  `atlan_source_connection_map` is set and the crawl emits no warehouse
+  lineage at all, the run now fails with an input error before anything is
+  uploaded, so publish changes nothing. Before, it logged a warning and
+  reported success, which is how warehouse lineage went missing unnoticed
+  from 0.4.5 on. Clear the map to run without warehouse lineage.
+- **The last attempt tolerates up to 25 transient document failures.**
+  Documents are few, so a short burst of rate limiting put them over the 2%
+  share (17 of 513, 3.3%) and failed an otherwise complete last attempt. The
+  floor applies only where a share is tolerated at all: an attempt with a
+  retry still to come still tolerates none.
+
+## [0.5.1] - Not released separately (ships in 0.5.2)
+
+### Fixed
+
+- **Warehouse lineage now goes through query views.** A query view
+  (`.query.view`) has no `table_name`, so a topic built on or joining one
+  lost those tables from its source lineage. A `query:` query view names its
+  sources by `base_view` and by each field's `<view>.<field>` key; they are
+  now followed to their tables, including query views built on query views
+  (to a depth of 5). Sources not in the model's YAML are counted in
+  `query_view_sources_unresolved`. `sql:` query views are still skipped, as
+  their tables would need the SQL parsed.
+
+### Changed
+
+- **Inherited topic copies are dropped as they are collected.** Each
+  workbook returns a copy of every topic it inherits, so the largest org
+  returned 1,312,132 topic records for 841 published topics, all held in
+  memory until the transform. A copy is now dropped on arrival when an
+  earlier record matches it in every field but `modelId` and comes from a
+  model on the same Omni connection, so it cannot change the output. Topics
+  a workbook redefines are always kept, and the owners tile lineage looks up
+  are recorded before the copy is dropped. On a synthetic org of that size,
+  peak memory for the topic records went from 1.24 GB to 32 MB. A resumed
+  attempt shares identical topic bodies while it reads the checkpoint back.
+  The crawl log reports `topic_records` and `topic_copies_dropped`, and the
+  transient-failure rate still counts every record.
+
+## [0.5.0] - Not released separately (ships in 0.5.2)
+
+Includes the 0.4.7 fix below. The 0.4.8 20h ceiling does not carry over: the
+v2 workflow is gone, and the crawl runs as 3 attempts of up to 8h that resume
+from a checkpoint (22h in total).
+
+### Changed
+
+- **Moved to Atlan application-sdk v3, running natively.** One `OmniApp`
+  replaces the v2 workflow and activities classes. The crawl and transform
+  run as one task, and Atlan's publish app writes the result, so the
+  connector no longer needs Atlan's Argo crossover. The setup and
+  credential forms, the extract → publish pipeline and `app.yaml` are
+  generated from `contract/app.pkl`. The marketplace card keeps
+  `package_id: @omni/omni` and the credential name stays
+  `atlan-connectors-omni`, so existing connections keep working.
+- **Typedefs are no longer registered by the app.** The platform
+  provisions them.
+- **Publish deletes assets Omni no longer returns**, through publish's own
+  diff.
+- **Local debug output, the playground page and the v2 end-to-end script
+  are removed.** `main.py` runs the v3 combined dev server, and
+  `scripts/local_crawl.py` still runs a crawl without the platform.
+- **Runtime base image is `app-runtime-base:3`**, the floating tag, so base
+  CVE fixes ship with each rebuild. Rebuild and scan the image at each release.
+- **The crawl checkpoint is deleted after a successful run.** RETAINED files
+  are not cleaned up by the platform.
+- **The lockfile resolves against public PyPI**, and vulnerable
+  transitive dependencies are upgraded: anyio 4.16.0, cryptography 50.0.2,
+  python-multipart 0.0.33, starlette 1.10.0, urllib3 2.8.0. This clears
+  9 HIGH/CRITICAL CVEs that 0.4.6 also carried. It replaces Dependabot PRs
+  #9, #11 and #16.
+
+### Added
+
+- **An invalid `atlan_source_connection_map` fails the run, and warehouse
+  lineage is reported.** A map that was bad JSON, not an object, or held a
+  value that is not an Atlan connection qualifiedName used to be ignored, so
+  every run finished green with no warehouse lineage. It now fails before the
+  crawl starts. The run output reports `source_lineage_processes`,
+  `source_lineage_inputs` and a `warnings` list (map keys that are not Omni
+  connection ids; a map that produced no lineage). Tables publish cannot find
+  are dropped in publish and are not visible to the worker.
+- **A crawl with transient fetch failures fails instead of publishing a
+  thin result.** Publish deletes what a run does not return, so a swallowed
+  5xx, timeout or burst 403 would delete the asset behind it on the next run.
+  Failures a retry cannot fix (404, permission 403, unparseable payload) stay
+  tolerated. Every attempt but the last fails on any transient failure and the
+  retry resumes from the checkpoint; the last tolerates up to 2% per category.
+  Seen on a real org: one flaky fetch dropped a topic-to-dashboard edge from
+  one of two otherwise identical crawls.
+- **A failed crawl resumes instead of starting over.** Finished models
+  are checkpointed to object storage every 2 minutes. A retried attempt
+  skips them and re-fetches only what is left, or what failed. The crawl
+  task now allows 3 attempts of up to 8h each, 22h in total. A model is
+  restored only if its crawl was complete; one that lost a topic's detail,
+  the override probe or its YAML to a temporary failure is fetched again.
+  Omni errors that a retry cannot fix (401, a 403 whose body says the token
+  has no permission, a bad request) fail at once instead of being retried.
+  A 403 that may be a burst refusal is still retried.
+- **Warehouse lineage resolves at publish time.** Source → topic lineage
+  inputs carry an identity (connector type, database, schema, name) that
+  Atlan's publish app matches against live assets. The worker no longer
+  needs an Atlan API key for lineage, and a deleted asset that shares a
+  name is never picked. Each table reference names its mapped Atlan
+  connection, and publish's lookup is limited to the connections in
+  `atlan_source_connection_map`, so a table that exists in two
+  connections of the same type links to the one its Omni connection is
+  mapped to.
+- **Lineage records carry `connectionQualifiedName`**, so deleting a
+  connection also removes its lineage.
+- **`crawl_only_content_backed_workbooks` is on the setup form again**,
+  default on. A workflow saved without it keeps the filter on.
+- **Better logs for models Omni forbids.** Each model whose YAML returns
+  403 is logged with its name, kind, connection and base model. The run
+  ends with counts by kind and by connection.
+
+### Fixed
+
+- **Restricted documents and folders keep their scope.** Omni returns
+  `scope` as `restricted` or `organization`; `restricted` was dropped, so
+  personal and narrowly shared documents arrived with no `omniV01Scope`
+  and could not be filtered. It is now emitted as `RESTRICTED`. This needs
+  the `RESTRICTED` value on the tenant's `OmniV01Scope` enum (atlanhq/models);
+  seed it before deploying this version.
+
+- **A view name claimed by two different `.view` files no longer resolves
+  to the first one.** `PROD.ANALYTICS/orders.view` and
+  `DEV.ANALYTICS/orders.view` both answer to `analytics__orders`, and a
+  topic using that name took whichever file was read first, so its catalog,
+  schema and warehouse lineage could point at the wrong table. Such a name
+  is now withheld and the topic is resolved through the topic API. Fully
+  qualified names still resolve locally. Each withheld name is logged and
+  counted as `ambiguous_view_names`.
+
+- **Every document that yields no model counts toward the workbook-filter
+  safety threshold.** A listed document with no identifier, or a document
+  whose detail has no `modelId`, was skipped without being counted. The list
+  of models in use came up short, the 2% threshold never tripped, and named
+  workbooks could be filtered out while the run reported success.
+
+- **The client and the transformer apply one workbook filter.** They had
+  separate copies that differed: the transformer compared `modelKind`
+  case-sensitively and ids by raw value. A workbook reported as `workbook`
+  had its topics skipped by the client but was still emitted, with no
+  topics. Both now call `app.model_filter.is_workbook_without_content`.
+
+- **`verify_ssl` is parsed as a flag.** A blank value keeps TLS
+  verification on, and the string `false` turns it off. Before, a blank
+  value turned it off and `"false"` left it on.
+
 ## [0.4.8] - 2026-12-04
 
 ### Changed
